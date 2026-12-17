@@ -4,12 +4,14 @@ mod cloud_games;
 mod custom_games;
 mod library;
 mod ludusavi;
+mod other_folders;
 mod posters;
 mod running_games;
 #[cfg(test)]
 mod safety_tests;
 mod save_folders;
 mod settings;
+mod taskbar_icon;
 mod tray;
 
 use std::path::PathBuf;
@@ -17,9 +19,11 @@ use std::path::PathBuf;
 use backups::{BackupReport, RestoreReport};
 use library::Library;
 use ludusavi::Ludusavi;
+use other_folders::FolderContents;
 use posters::Posters;
 use serde::Serialize;
 use settings::Settings;
+use tauri::ipc::Channel;
 use tauri::{AppHandle, Manager, State, WindowEvent};
 use tauri_plugin_autostart::{MacosLauncher, ManagerExt};
 
@@ -51,18 +55,43 @@ fn set_backup_folder(state: State<'_, AppState>, folder: PathBuf) -> Result<(), 
     state.ludusavi.set_backup_folder(folder)
 }
 
+/// A `Channel` sends values to React while the command is still running.
 #[tauri::command(async)]
-fn back_up(state: State<'_, AppState>, name: Option<String>) -> Result<BackupReport, String> {
-    state.ludusavi.back_up(name.as_deref())
+fn back_up(
+    state: State<'_, AppState>,
+    name: Option<String>,
+    on_progress: Channel<f64>,
+) -> Result<BackupReport, String> {
+    state
+        .ludusavi
+        .back_up_with_progress(name.as_deref(), |done| {
+            // Only the progress bar depends on this, so never stop a backup for it.
+            let _ = on_progress.send(done);
+        })
 }
 
+/// Restores from SaveShip's own backup folder, or from another one if `folder` is given.
 #[tauri::command(async)]
 fn restore_backup(
     state: State<'_, AppState>,
     name: String,
     id: String,
+    folder: Option<PathBuf>,
 ) -> Result<RestoreReport, String> {
-    state.ludusavi.restore(&name, &id)
+    match folder {
+        Some(folder) => state.ludusavi.restore_from(&folder, &name, &id),
+        None => state.ludusavi.restore(&name, &id),
+    }
+}
+
+/// Lists the backups in a folder, for every game or just the one called `name`.
+#[tauri::command(async)]
+fn look_in_folder(
+    state: State<'_, AppState>,
+    folder: PathBuf,
+    name: Option<String>,
+) -> Result<FolderContents, String> {
+    state.ludusavi.look_in_folder(&folder, name.as_deref())
 }
 
 #[tauri::command(async)]
@@ -187,6 +216,7 @@ fn documents_dir(app: &tauri::App) -> tauri::Result<PathBuf> {
 
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
+    taskbar_icon::use_own_app_id();
     let mut builder = tauri::Builder::default();
     // Opening SaveShip twice shows the window that is already there. Development builds
     // skip this, so they can run next to the installed app.
@@ -221,6 +251,10 @@ pub fn run() {
             }
             app.manage(AppState { ludusavi, posters });
             tray::create(app)?;
+            if let Some(window) = app.get_webview_window("main") {
+                // Only a wrong icon if it fails, so carry on.
+                let _ = taskbar_icon::set(&window);
+            }
             auto_backup::start(app.handle().clone());
             if !std::env::args().any(|arg| arg == HIDDEN) {
                 tray::show_window(app.handle());
@@ -239,6 +273,7 @@ pub fn run() {
             set_backup_folder,
             back_up,
             restore_backup,
+            look_in_folder,
             add_game,
             remove_added_path,
             set_program,

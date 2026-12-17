@@ -1,7 +1,10 @@
 //! Backing up and restoring.
 //!
 //! The promise this file has to keep: a restore never destroys the current save.
-//! The numbered steps in `restore` and the functions below it show how.
+//! The numbered steps in `restore_safely` and the functions below it show how.
+//!
+//! The backup to restore can be in SaveShip's own folder or in any other one (see
+//! `other_folders.rs`). The current save always goes into SaveShip's own folder first.
 
 use std::collections::BTreeMap;
 use std::fs;
@@ -11,11 +14,18 @@ use std::time::Duration;
 
 use serde::Serialize;
 
+use crate::library::has_saves;
 use crate::ludusavi::{ApiBackup, ApiGame, Change, Ludusavi};
+use crate::other_folders::same_folder;
 
 const BEFORE_RESTORE: &str = "Before a restore";
+const CANT_BACK_UP: &str = "Nothing was restored, because your current save couldn't be backed up \
+    first. If you added this game by hand, add its save folder again.";
 /// Windows limits how long a command can be, so name at most this many games at once.
 const NAMES_AT_ONCE: usize = 100;
+/// Ludusavi only answers when it is done. So a backup of every game is split into at most
+/// this many parts (unless there are very many games), to be able to show progress.
+const PARTS: usize = 20;
 
 #[derive(Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -51,37 +61,68 @@ pub struct RestoreReport {
 impl Ludusavi {
     /// Backs up one game, or every game when `game` is `None`.
     pub fn back_up(&self, game: Option<&str>) -> Result<BackupReport, String> {
+        self.back_up_with_progress(game, |_| {})
+    }
+
+    /// The same, but also calls `progress` with how much is done, from 0 to 1. With just
+    /// one game there is nothing to count, so then it is never called.
+    pub fn back_up_with_progress(
+        &self,
+        game: Option<&str>,
+        progress: impl Fn(f64),
+    ) -> Result<BackupReport, String> {
         let _busy = self.one_at_a_time();
         match game {
             Some(name) => self.make_backup(&[name]),
-            None => self.back_up_all(),
+            None => self.back_up_all(progress),
         }
     }
 
     /// Backs up every game, except those the cloud setting leaves out.
-    fn back_up_all(&self) -> Result<BackupReport, String> {
-        let skipped = self.skipped_cloud_games();
-        if skipped.is_empty() {
-            return self.make_backup(&[]);
+    fn back_up_all(&self, progress: impl Fn(f64)) -> Result<BackupReport, String> {
+        let cloud_games = self.skipped_cloud_games();
+        let mut total = BackupReport::default();
+        let mut names = Vec::new();
+        // If Ludusavi doesn't know one of the names it gets, it backs up nothing at all. So
+        // ask it for the names right before. This also says which saves changed.
+        for (name, game) in self.preview_backup("--no-manifest-update", None)?.games {
+            if cloud_games.contains(&name) {
+                total.skipped.push(name);
+            } else if game.change == Change::Same && !game.has_failures() {
+                total.unchanged.push(name);
+            } else if has_saves(&game) {
+                names.push(name);
+            }
         }
-        // To leave some out, name all the others. If Ludusavi doesn't know one of the
-        // names it backs up nothing at all, so ask it for the names right before.
-        let found = self.preview_backup("--no-manifest-update", None)?.games;
-        let (skipped, wanted): (Vec<String>, Vec<String>) =
-            found.into_keys().partition(|name| skipped.contains(name));
+        self.mark_unchanged(&total.unchanged);
+        if names.is_empty() {
+            return Ok(total);
+        }
 
-        let mut total = BackupReport {
-            skipped,
-            ..BackupReport::default()
-        };
-        for names in wanted.chunks(NAMES_AT_ONCE) {
-            let names: Vec<&str> = names.iter().map(String::as_str).collect();
-            let report = self.make_backup(&names)?;
+        let result = self.back_up_in_parts(&names, &mut total, progress);
+        // Every part has different games, so one wait at the end is enough.
+        wait_for_a_new_backup_name();
+        result.map(|()| total)
+    }
+
+    fn back_up_in_parts(
+        &self,
+        names: &[String],
+        total: &mut BackupReport,
+        progress: impl Fn(f64),
+    ) -> Result<(), String> {
+        progress(0.0);
+        let part_size = names.len().div_ceil(PARTS).clamp(1, NAMES_AT_ONCE);
+        for (index, part) in names.chunks(part_size).enumerate() {
+            let part: Vec<&str> = part.iter().map(String::as_str).collect();
+            let report = self.run_backup(&part)?;
             total.backed_up.extend(report.backed_up);
             total.unchanged.extend(report.unchanged);
             total.failed.extend(report.failed);
+            let done = (index + 1) * part_size;
+            progress((done as f64 / names.len() as f64).min(1.0));
         }
-        Ok(total)
+        Ok(())
     }
 
     /// Backs up a game that just closed, and updates its size in the grid. This also
@@ -101,38 +142,54 @@ impl Ludusavi {
     /// Replaces the current save with an older backup.
     pub fn restore(&self, game: &str, id: &str) -> Result<RestoreReport, String> {
         let _busy = self.one_at_a_time();
+        self.restore_safely(&self.backup_folder()?, game, id)
+    }
 
+    /// Restores a backup from the folder `source`. Only call this while holding
+    /// `one_at_a_time`.
+    pub fn restore_safely(
+        &self,
+        source: &Path,
+        game: &str,
+        id: &str,
+    ) -> Result<RestoreReport, String> {
         // 1. Make sure the chosen backup is really there and intact.
-        let (folder, backups) = self.backups_of(game)?;
+        let (folder, backups) = self.backups_of(source, game)?;
         let chosen = backups
             .iter()
             .find(|backup| backup.name == id)
             .ok_or("That backup no longer exists.")?;
-        check_stored_files(&folder.join(id), &self.preview_restore(game, id)?)?;
+        check_stored_files(&folder.join(id), &self.preview_restore(source, game, id)?)?;
 
         // 2. Making the safety backup can push the oldest backup out, and that might be
         //    the very one we want. Locked backups are never deleted, so lock it meanwhile.
-        if !chosen.locked {
+        //    Other folders don't get a safety backup, so nothing in them is ever changed.
+        let must_lock = !chosen.locked && same_folder(source, &self.backup_folder()?);
+        if must_lock {
             self.edit_backup(game, id, &["--lock"])?;
         }
-        let result = self.back_up_then_restore(game, id);
-        if !chosen.locked {
+        let result = self.back_up_then_restore(source, game, id);
+        if must_lock {
             // If this fails the backup just stays locked, which is harmless.
             let _ = self.edit_backup(game, id, &["--unlock"]);
         }
         result
     }
 
-    fn back_up_then_restore(&self, game: &str, id: &str) -> Result<RestoreReport, String> {
+    fn back_up_then_restore(
+        &self,
+        source: &Path,
+        game: &str,
+        id: &str,
+    ) -> Result<RestoreReport, String> {
         // 3. If the restore replaces anything, back up the current save first.
         //    If any of it can't be backed up, stop here.
         let mut undo_id = None;
-        if !self.files_replaced_by(game, id)?.is_empty() {
-            undo_id = Some(self.make_safety_backup(game, id)?);
+        if !files_replaced_by(&self.preview_restore(source, game, id)?).is_empty() {
+            undo_id = Some(self.make_safety_backup(source, game, id)?);
         }
 
         // 5. Now it is safe to restore.
-        let folder = self.backup_folder()?;
         let output = self.run_api(&[
             "--no-manifest-update",
             "restore",
@@ -140,7 +197,7 @@ impl Ludusavi {
             "--api",
             "--no-cloud-sync",
             "--path",
-            &folder.to_string_lossy(),
+            &source.to_string_lossy(),
             "--backup",
             id,
             "--",
@@ -156,13 +213,11 @@ impl Ludusavi {
         })
     }
 
-    /// Backs up the current save and returns the ID of the backup that holds it.
-    fn make_safety_backup(&self, game: &str, id: &str) -> Result<String, String> {
+    /// Backs up the current save into SaveShip's own folder, before the backup `id` in
+    /// `source` replaces it. Returns the ID of the backup that holds it.
+    fn make_safety_backup(&self, source: &Path, game: &str, id: &str) -> Result<String, String> {
         // The cloud setting doesn't matter here, because the game is named.
-        let safety = self.make_backup(&[game]).map_err(|_| {
-            "Nothing was restored, because your current save couldn't be backed up first. \
-             If you added this game by hand, add its save folder again."
-        })?;
+        let safety = self.make_backup(&[game]).map_err(|_| CANT_BACK_UP)?;
         if !safety.failed.is_empty() {
             return Err(
                 "Nothing was restored, because your current save couldn't be backed up first. \
@@ -173,11 +228,15 @@ impl Ludusavi {
 
         // 4. Don't take step 3's word for it. Every file the restore would replace must be
         //    in the newest backup, matching what is on disk right now.
-        let (folder, backups) = self.backups_of(game)?;
-        let newest = backups.last().ok_or("The safety backup is missing.")?;
-        let saved = self.preview_restore(game, &newest.name)?;
+        let own_folder = self.backup_folder()?;
+        // Without any backups here, Ludusavi didn't recognize the game or found no saves.
+        let (folder, backups) = self
+            .backups_of(&own_folder, game)
+            .map_err(|_| CANT_BACK_UP)?;
+        let newest = backups.last().ok_or(CANT_BACK_UP)?;
+        let saved = self.preview_restore(&own_folder, game, &newest.name)?;
         check_stored_files(&folder.join(&newest.name), &saved)?;
-        for path in self.files_replaced_by(game, id)? {
+        for path in files_replaced_by(&self.preview_restore(source, game, id)?) {
             let item = saved.files.get(&path).or(saved.registry.get(&path));
             if item.is_none_or(|item| item.change != Change::Same) {
                 return Err(format!(
@@ -191,29 +250,6 @@ impl Ludusavi {
             let _ = self.edit_backup(game, &newest.name, &["--comment", BEFORE_RESTORE]);
         }
         Ok(newest.name.clone())
-    }
-
-    /// Files and registry keys that exist now and would change in a restore.
-    fn files_replaced_by(&self, game: &str, id: &str) -> Result<Vec<String>, String> {
-        let preview = self.preview_restore(game, id)?;
-        let files = preview.files.iter().filter(|(path, file)| {
-            match file.change {
-                Change::Same => false,
-                // "New" should mean there is no such file yet, but Ludusavi also says it
-                // when a running game stops it from reading the file. So look for ourselves,
-                // and if even that fails, assume the file is there.
-                Change::New => Path::new(path).try_exists().unwrap_or(true),
-                _ => true,
-            }
-        });
-        let registry = preview
-            .registry
-            .iter()
-            .filter(|(_, key)| !matches!(key.change, Change::New | Change::Same));
-        Ok(files
-            .chain(registry)
-            .map(|(path, _)| path.clone())
-            .collect())
     }
 
     /// Every game's backups, newest first.
@@ -241,9 +277,8 @@ impl Ludusavi {
     }
 
     /// The folder holding one game's backups, and the backups from oldest to newest.
-    fn backups_of(&self, game: &str) -> Result<(PathBuf, Vec<ApiBackup>), String> {
-        let folder = self.backup_folder()?;
-        let path = folder.to_string_lossy();
+    fn backups_of(&self, source: &Path, game: &str) -> Result<(PathBuf, Vec<ApiBackup>), String> {
+        let path = source.to_string_lossy();
         let mut output = self.run_api(&["backups", "--api", "--path", &path, "--", game])?;
         let found = output
             .games
@@ -252,8 +287,17 @@ impl Ludusavi {
         Ok((found.backup_path, oldest_first(found.backups)))
     }
 
-    /// Backs up the named games, or every game Ludusavi finds if there are no names.
+    /// Backs up the named games.
     fn make_backup(&self, names: &[&str]) -> Result<BackupReport, String> {
+        let report = self.run_backup(names)?;
+        if !report.backed_up.is_empty() || !report.failed.is_empty() {
+            wait_for_a_new_backup_name();
+        }
+        Ok(report)
+    }
+
+    /// Only call this through `make_backup` or `back_up_in_parts`, because of the wait.
+    fn run_backup(&self, names: &[&str]) -> Result<BackupReport, String> {
         let folder = self.backup_folder()?;
         let path = folder.to_string_lossy();
         let keep = self.settings()?.keep_backups.to_string();
@@ -271,15 +315,13 @@ impl Ludusavi {
             &keep,
             "--differential-limit",
             "0",
+            "--",
         ];
-        if !names.is_empty() {
-            args.push("--");
-            args.extend(names);
-        }
+        args.extend(names);
 
         let output = self.run_api(&args)?;
         if names.len() > 1 && !output.errors.unknown_games.is_empty() {
-            return Err("Nothing was backed up, because the game list changed. Try again.".into());
+            return Err("The backup stopped, because the game list changed. Try again.".into());
         }
         let mut report = BackupReport::default();
         for (name, game) in output.games {
@@ -291,19 +333,13 @@ impl Ludusavi {
                 report.backed_up.push(name);
             }
         }
-        if !report.backed_up.is_empty() || !report.failed.is_empty() {
-            // Ludusavi names backups by date and time, down to the second. A second backup
-            // within the same second would overwrite the first, so make that impossible.
-            thread::sleep(Duration::from_millis(1100));
-        }
         self.mark_unchanged(&report.backed_up);
         self.mark_unchanged(&report.unchanged);
         Ok(report)
     }
 
-    /// What restoring this backup would do. Changes nothing.
-    fn preview_restore(&self, game: &str, id: &str) -> Result<ApiGame, String> {
-        let folder = self.backup_folder()?;
+    /// What restoring this backup from the folder `source` would do. Changes nothing.
+    pub fn preview_restore(&self, source: &Path, game: &str, id: &str) -> Result<ApiGame, String> {
         let mut output = self.run_api(&[
             "--no-manifest-update",
             "restore",
@@ -311,7 +347,7 @@ impl Ludusavi {
             "--force",
             "--api",
             "--path",
-            &folder.to_string_lossy(),
+            &source.to_string_lossy(),
             "--backup",
             id,
             "--",
@@ -323,6 +359,7 @@ impl Ludusavi {
             .ok_or_else(|| "Ludusavi couldn't open that backup.".into())
     }
 
+    /// Changes a backup's label or lock. This is only ever done in SaveShip's own folder.
     fn edit_backup(&self, game: &str, id: &str, change: &[&str]) -> Result<(), String> {
         let folder = self.backup_folder()?;
         let path = folder.to_string_lossy();
@@ -333,7 +370,35 @@ impl Ludusavi {
     }
 }
 
-fn oldest_first(mut backups: Vec<ApiBackup>) -> Vec<ApiBackup> {
+/// Files and registry keys that exist now and would change in this restore.
+pub fn files_replaced_by(preview: &ApiGame) -> Vec<String> {
+    let files = preview.files.iter().filter(|(path, file)| {
+        match file.change {
+            Change::Same => false,
+            // "New" should mean there is no such file yet, but Ludusavi also says it
+            // when a running game stops it from reading the file. So look for ourselves,
+            // and if even that fails, assume the file is there.
+            Change::New => Path::new(path).try_exists().unwrap_or(true),
+            _ => true,
+        }
+    });
+    let registry = preview
+        .registry
+        .iter()
+        .filter(|(_, key)| !matches!(key.change, Change::New | Change::Same));
+    files
+        .chain(registry)
+        .map(|(path, _)| path.clone())
+        .collect()
+}
+
+/// Ludusavi names backups by date and time, down to the second. A second backup of a game
+/// within the same second would overwrite the first, so make that impossible.
+fn wait_for_a_new_backup_name() {
+    thread::sleep(Duration::from_millis(1100));
+}
+
+pub fn oldest_first(mut backups: Vec<ApiBackup>) -> Vec<ApiBackup> {
     // These dates sort correctly as plain text, because they are all UTC.
     backups.sort_by(|a, b| a.when.cmp(&b.when));
     backups
@@ -341,7 +406,7 @@ fn oldest_first(mut backups: Vec<ApiBackup>) -> Vec<ApiBackup> {
 
 /// Ludusavi doesn't notice when files are missing from a backup folder, so compare
 /// what is stored with what the backup is supposed to contain.
-fn check_stored_files(folder: &Path, expected: &ApiGame) -> Result<(), String> {
+pub fn check_stored_files(folder: &Path, expected: &ApiGame) -> Result<(), String> {
     // SaveShip always makes full backups in plain folders. Zips, "." and partial
     // ("-diff") backups only come from Ludusavi itself and can't be compared this way.
     let name = folder.file_name().unwrap_or_default().to_string_lossy();

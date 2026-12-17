@@ -2,7 +2,8 @@ import { useCallback, useEffect, useRef, useState } from "react";
 import { About } from "./About";
 import { AddGame } from "./AddGame";
 import * as api from "./api";
-import type { Game, Library } from "./api";
+import type { FolderContents, FoundBackup, Game, Library } from "./api";
+import { ConfirmDialog } from "./ConfirmDialog";
 import { FilterPanel } from "./FilterPanel";
 import {
   countFilters,
@@ -16,6 +17,8 @@ import {
 import { countGames, formatBytes, formatDate } from "./format";
 import { GameCard, GameRow } from "./GameCard";
 import { GameDetails } from "./GameDetails";
+import { ProgressBar, toPercent, type Progress } from "./ProgressBar";
+import { RestoreDialog } from "./RestoreDialog";
 import { SettingsDialog } from "./SettingsDialog";
 import { usePosters } from "./usePosters";
 import { useSaved } from "./useSaved";
@@ -26,14 +29,26 @@ const SORTS = Object.keys(SORT_LABELS) as Sort[];
 
 interface Notice {
   text: string;
+  /** More about it, one line each. */
+  lines?: string[];
   error?: boolean;
   action?: { label: string; run: () => void };
+}
+
+interface RestoreChoice {
+  name: string;
+  id: string;
+  /** Where the backup is, if not in SaveShip's own backup folder. */
+  folder?: string;
+  when?: string;
 }
 
 export default function App() {
   const [library, setLibrary] = useState<Library | null>(null);
   const [scanning, setScanning] = useState(true);
   const [busy, setBusy] = useState<string | null>(null);
+  /** Shows the green bar during a backup or a restore. */
+  const [progress, setProgress] = useState<Progress | null>(null);
   const [notice, setNotice] = useState<Notice | null>(null);
   const [search, setSearch] = useState("");
   const [showFilters, setShowFilters] = useState(false);
@@ -44,6 +59,10 @@ export default function App() {
   const [openGame, setOpenGame] = useState<string | null>(null);
   /** The name to start with while adding a folder, or null when not adding. */
   const [addingTo, setAddingTo] = useState<string | null>(null);
+  /** The number of backups each game keeps, while asking whether to back up every game. */
+  const [askingBackUpAll, setAskingBackUpAll] = useState<{ keepBackups: number } | null>(null);
+  /** What was found in a folder to restore from, until the user confirms or cancels. */
+  const [found, setFound] = useState<{ contents: FolderContents; onlyGame?: string } | null>(null);
   const [showSettings, setShowSettings] = useState(false);
   const [showAbout, setShowAbout] = useState(false);
 
@@ -106,6 +125,7 @@ export default function App() {
       await refresh().catch(() => undefined);
     } finally {
       setBusy(null);
+      setProgress(null);
     }
   }
 
@@ -132,10 +152,23 @@ export default function App() {
     void scan();
   }
 
+  async function askBackUpAll() {
+    if (!library?.backupFolder && !(await chooseBackupFolder())) return;
+    try {
+      setAskingBackUpAll(await api.getSettings());
+    } catch (reason) {
+      setNotice({ error: true, text: String(reason) });
+    }
+  }
+
   async function backUp(name?: string) {
     if (!library?.backupFolder && !(await chooseBackupFolder())) return;
-    await perform(name ? "Backing up…" : "Backing up every game…", async () => {
-      const report = await api.backUp(name);
+    setProgress("unknown");
+    await perform(name ? "Backing up…" : "Checking which saves changed…", async () => {
+      const report = await api.backUp(name, (done) => {
+        setBusy("Backing up every game…");
+        setProgress(done);
+      });
       if (report.failed.length > 0) {
         return {
           error: true,
@@ -159,25 +192,54 @@ export default function App() {
     });
   }
 
-  async function restore(name: string, id: string, undoing = false) {
-    const backup = games.find((game) => game.name === name)?.backups.find((b) => b.id === id);
+  /** Asks for a folder and shows its backups. Nothing is restored yet. */
+  async function chooseRestoreFolder(onlyGame?: string) {
+    if (!library?.backupFolder && !(await chooseBackupFolder())) return;
+    const folder = await api.pickFolder("Choose a folder to restore from");
+    if (!folder) return;
+    setBusy("Looking for backups in that folder…");
+    setNotice(null);
+    try {
+      setFound({ contents: await api.lookInFolder(folder, onlyGame), onlyGame });
+    } catch (reason) {
+      setNotice({ error: true, text: String(reason) });
+    } finally {
+      setBusy(null);
+    }
+  }
+
+  function restoreFound(backups: FoundBackup[]) {
+    const folder = found?.contents.folder;
+    setFound(null);
+    void restore(backups.map(({ game, id, when }) => ({ name: game, id, when, folder })));
+  }
+
+  /** Restores one game or several. If one fails, the others still go ahead. */
+  async function restore(choices: RestoreChoice[], undoing = false) {
+    setProgress("unknown");
     await perform("Backing up your current save, then restoring…", async () => {
-      const { undoId, complete } = await api.restoreBackup(name, id);
-      const action = undoId
-        ? { label: undoing ? "Redo" : "Undo", run: () => void restore(name, undoId, !undoing) }
-        : undefined;
-      if (!complete) {
-        return {
-          error: true,
-          text: "Some files couldn't be restored. Close the game, then try again or undo.",
-          action,
-        };
+      const undo: RestoreChoice[] = [];
+      const problems: RestoreProblem[] = [];
+      for (const [index, { name, id, folder }] of choices.entries()) {
+        if (choices.length > 1) {
+          setBusy(`Restoring ${index + 1} of ${choices.length}: ${name}…`);
+          setProgress(index / choices.length);
+        }
+        try {
+          const { undoId, complete } = await api.restoreBackup(name, id, folder);
+          if (undoId) undo.push({ name, id: undoId });
+          if (!complete) {
+            const text = "Some files couldn't be restored. Close the game, then try again or undo.";
+            problems.push({ name, text });
+          }
+        } catch (reason) {
+          problems.push({ name, text: String(reason) });
+        }
       }
-      if (undoing) return { text: "Undone. Your save is back to how it was.", action };
-      return {
-        text: backup ? `Restored the save from ${formatDate(backup.when)}.` : "Restored.",
-        action,
-      };
+      if (choices.length > 1) setProgress(1);
+      const run = () => void restore(undo, !undoing);
+      const action = undo.length > 0 ? { label: undoing ? "Redo" : "Undo", run } : undefined;
+      return { ...describeRestore(choices, problems, undoing), action };
     });
   }
 
@@ -237,9 +299,17 @@ export default function App() {
   const totalBytes = games.reduce((sum, game) => sum + game.saveBytes, 0);
   const selected = games.find((game) => game.name === openGame);
 
+  const busyText =
+    busy && typeof progress === "number" ? `${busy} ${toPercent(progress)}%` : busy;
+
   const noticeBox = notice && (
     <div className={notice.error ? "notice error" : "notice"} role={notice.error ? "alert" : "status"}>
       <span className="selectable">{notice.text}</span>
+      {notice.lines?.map((line) => (
+        <span key={line} className="selectable">
+          {line}
+        </span>
+      ))}
       {notice.action && (
         <div className="actions">
           <button onClick={notice.action.run}>{notice.action.label}</button>
@@ -253,7 +323,7 @@ export default function App() {
       <header>
         <h1>SaveShip</h1>
         <p className="summary" role="status">
-          {busy ??
+          {busyText ??
             (scanning
               ? "Scanning for saves…"
               : library &&
@@ -272,10 +342,13 @@ export default function App() {
         </button>
         <button
           className="primary"
-          onClick={() => void backUp()}
+          onClick={() => void askBackUpAll()}
           disabled={busy !== null || games.length === 0}
         >
-          Back up all
+          Back up
+        </button>
+        <button onClick={() => void chooseRestoreFolder()} disabled={busy !== null || !library}>
+          Restore
         </button>
         <button onClick={() => setAddingTo("")} disabled={busy !== null}>
           Add game
@@ -381,10 +454,11 @@ export default function App() {
           game={selected}
           poster={posters[selected.name]}
           showPoster={!listView}
-          busy={busy}
+          busy={busyText}
           notice={noticeBox}
           onBackUp={() => void backUp(selected.name)}
-          onRestore={(id) => void restore(selected.name, id)}
+          onRestore={({ id, when }) => void restore([{ name: selected.name, id, when }])}
+          onRestoreFromFolder={() => void chooseRestoreFolder(selected.name)}
           onAddFolder={() => setAddingTo(selected.name)}
           onRemoveFolder={(path) => void removeFolder(selected.name, path)}
           onChooseProgram={() => void chooseProgram(selected.name)}
@@ -402,6 +476,32 @@ export default function App() {
           onClose={() => setAddingTo(null)}
         />
       )}
+      {askingBackUpAll && (
+        <ConfirmDialog
+          title="Back up every game?"
+          onCancel={() => setAskingBackUpAll(null)}
+          onContinue={() => {
+            setAskingBackUpAll(null);
+            void backUp();
+          }}
+        >
+          <p className="selectable">
+            This makes new backups in {library?.backupFolder}. Your current saves stay as they are.
+          </p>
+          <p>
+            Only the newest {askingBackUpAll.keepBackups} backups of each game are kept, so older
+            ones may be deleted.
+          </p>
+        </ConfirmDialog>
+      )}
+      {found && (
+        <RestoreDialog
+          {...found}
+          games={games}
+          onRestore={restoreFound}
+          onClose={() => setFound(null)}
+        />
+      )}
       {showSettings && (
         <SettingsDialog
           onChooseFolder={changeBackupFolder}
@@ -412,8 +512,36 @@ export default function App() {
         />
       )}
       {showAbout && <About onClose={() => setShowAbout(false)} />}
+      {progress !== null && <ProgressBar progress={progress} label={busy ?? "Working…"} />}
     </>
   );
+}
+
+interface RestoreProblem {
+  name: string;
+  text: string;
+}
+
+/** Sums up how a restore went. */
+function describeRestore(
+  choices: RestoreChoice[],
+  problems: RestoreProblem[],
+  undoing: boolean,
+): Notice {
+  const [first] = choices;
+  if (choices.length === 1) {
+    if (problems.length > 0) return { error: true, text: problems[0].text };
+    if (undoing) return { text: `Undone. The save of ${first.name} is back to how it was.` };
+    return { text: first.when ? `Restored the save from ${formatDate(first.when)}.` : "Restored." };
+  }
+  const count = countGames(choices.length - problems.length);
+  const text = undoing ? `Put back the earlier saves of ${count}.` : `Restored ${count}.`;
+  if (problems.length === 0) return { text };
+  return {
+    error: true,
+    text: `${text} ${countGames(problems.length)} had a problem:`,
+    lines: problems.map((problem) => `${problem.name}: ${problem.text}`),
+  };
 }
 
 /** A ring with eight teeth. The teeth are the dashes of a dashed circle. */

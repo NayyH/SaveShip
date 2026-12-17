@@ -1,5 +1,5 @@
 import { useState, type ReactNode } from "react";
-import type { Game } from "./api";
+import type { Backup, Game } from "./api";
 import { Dialog } from "./Dialog";
 import { hasSaves } from "./filters";
 import { formatBytes, formatDate } from "./format";
@@ -15,7 +15,8 @@ interface Props {
   /** The result of the last action, shown inside the dialog. */
   notice: ReactNode;
   onBackUp: () => void;
-  onRestore: (id: string) => void;
+  onRestore: (backup: Backup) => void;
+  onRestoreFromFolder: () => void;
   onAddFolder: () => void;
   onRemoveFolder: (path: string) => void;
   onChooseProgram: () => void;
@@ -58,12 +59,19 @@ export function GameDetails(props: Props) {
           </p>
           {game.skipped && (
             <p className="muted">
-              Left out of “Back up all” and automatic backups, because it has cloud saves.
+              Left out of automatic backups and the main “Back up” button, because it has cloud saves.
             </p>
           )}
           <div className="actions">
             <button className="primary" onClick={props.onBackUp} disabled={busy !== null}>
               Back up now
+            </button>
+            <button
+              title="Restore from a folder you choose"
+              onClick={props.onRestoreFromFolder}
+              disabled={busy !== null}
+            >
+              Restore
             </button>
             {!hasSaves(game) && (
               <button onClick={props.onAddFolder} disabled={busy !== null}>
@@ -133,7 +141,7 @@ export function GameDetails(props: Props) {
                           disabled={busy !== null}
                           onClick={() => {
                             setConfirming(null);
-                            props.onRestore(backup.id);
+                            props.onRestore(backup);
                           }}
                         >
                           Restore this backup

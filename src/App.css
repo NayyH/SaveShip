@@ -8,6 +8,7 @@
   --accent: #fff;
   --attention: #f2b544;
   --danger: #ff8f7a;
+  --progress: #35c46a;
 
   color-scheme: dark;
   color: var(--text);
@@ -257,6 +258,41 @@ main {
   text-align: right;
 }
 
+/* ---------- Progress bar ---------- */
+
+.progress {
+  inset: auto 0 0;
+  width: 100%;
+  height: 8px;
+  margin: 0;
+  padding: 0;
+  overflow: hidden;
+  background: #16331f;
+  border: 0;
+}
+
+.progress div {
+  height: 100%;
+  background: var(--progress);
+  transition: width 0.4s;
+}
+
+/* Slides from side to side while there is nothing to count yet. */
+.progress .waiting {
+  width: 30%;
+  animation: waiting 1.4s ease-in-out infinite alternate;
+}
+
+@keyframes waiting {
+  from {
+    transform: translateX(0);
+  }
+
+  to {
+    transform: translateX(233%);
+  }
+}
+
 /* ---------- Messages ---------- */
 
 .notice {
@@ -330,6 +366,23 @@ dialog pre {
   display: flex;
   flex-wrap: wrap;
   gap: 8px;
+}
+
+/* The X and the title next to it stay in view while the window scrolls. */
+dialog .close {
+  position: sticky;
+  top: 0;
+  z-index: 2;
+  float: right;
+}
+
+dialog .close + h2 {
+  position: sticky;
+  top: -24px;
+  z-index: 1;
+  margin: -24px -24px 0;
+  padding: 26px 24px 10px;
+  background: var(--bg);
 }
 
 /* ---------- Game details ---------- */
@@ -414,6 +467,65 @@ dialog h3 {
   margin-top: 24px;
 }
 
+/* ---------- Restore from a folder ---------- */
+
+.restore,
+.warning {
+  padding-bottom: 0;
+  overflow-wrap: anywhere;
+}
+
+.restore .rows,
+.warning .rows {
+  margin-top: 16px;
+}
+
+.restore .select-all {
+  margin-top: 16px;
+}
+
+.restore label {
+  display: flex;
+  gap: 14px;
+  width: 100%;
+}
+
+.restore strong,
+.warning strong {
+  font-weight: 600;
+}
+
+.restore .status,
+.restore small,
+.warning small {
+  display: block;
+  margin-top: 2px;
+}
+
+.restore small,
+.warning small {
+  color: var(--muted);
+  font-size: 12.5px;
+}
+
+/* Stays in view while a long list scrolls behind it. */
+.restore .dialog-end,
+.warning .dialog-end {
+  position: sticky;
+  bottom: 0;
+  margin: 0;
+  padding: 16px 0 24px;
+  background: var(--bg);
+}
+
+.restore .replaces {
+  color: var(--attention);
+}
+
+.restore .problem {
+  color: var(--danger);
+}
+
 /* ---------- Settings ---------- */
 
 .setting {
@@ -446,7 +558,8 @@ form.setting {
   align-items: flex-end;
 }
 
-input[type="checkbox"] {
+input[type="checkbox"],
+input[type="radio"] {
   flex: none;
   width: 20px;
   height: 20px;

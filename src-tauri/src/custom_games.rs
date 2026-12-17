@@ -131,7 +131,7 @@ fn from_pattern(pattern: &str) -> String {
 }
 
 /// Windows ignores upper and lower case in paths, so compare them in lower case.
-fn contains(outer: &Path, inner: &Path) -> bool {
+pub fn contains(outer: &Path, inner: &Path) -> bool {
     let lower = |path: &Path| PathBuf::from(path.to_string_lossy().to_lowercase());
     lower(inner).starts_with(lower(outer))
 }

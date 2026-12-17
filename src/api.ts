@@ -1,9 +1,9 @@
-import { convertFileSrc, invoke } from "@tauri-apps/api/core";
+import { Channel, convertFileSrc, invoke } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
 import { open } from "@tauri-apps/plugin-dialog";
 
-// These types mirror the Rust structs in library.rs, backups.rs and settings.rs,
-// all in src-tauri/src.
+// These types mirror the Rust structs in library.rs, backups.rs, other_folders.rs and
+// settings.rs, all in src-tauri/src.
 
 export interface Library {
   scanned: boolean;
@@ -22,7 +22,7 @@ export interface Game {
   changed: boolean;
   /** Another game in the library includes some of the same files. */
   sharesFiles: boolean;
-  /** Left out of "Back up all" and automatic backups, because it has cloud saves. */
+  /** Left out of the "Back up" button and automatic backups, because it has cloud saves. */
   skipped: boolean;
   /** Newest first. */
   backups: Backup[];
@@ -50,6 +50,25 @@ export interface RestoreReport {
   complete: boolean;
 }
 
+/** What is in a folder picked to restore from. */
+export interface FolderContents {
+  folder: string;
+  backups: FoundBackup[];
+}
+
+export interface FoundBackup {
+  game: string;
+  id: string;
+  when: string;
+  bytes: number;
+  /** Where the saves would go. */
+  folders: string[];
+  /** "nothing": already the same. "adds": writes only files that don't exist yet. */
+  effect: "nothing" | "adds" | "replaces";
+  /** Why it can't be restored on this PC, or null if it can. */
+  problem: string | null;
+}
+
 export interface Settings {
   backupFolder: string | null;
   autoBackup: boolean;
@@ -75,11 +94,20 @@ export const scanLibrary = () => invoke<void>("scan_library");
 
 export const setBackupFolder = (folder: string) => invoke<void>("set_backup_folder", { folder });
 
-/** Backs up one game, or every game if no name is given. */
-export const backUp = (name?: string) => invoke<BackupReport>("back_up", { name });
+/**
+ * Backs up one game, or every game if no name is given. For every game, `onProgress` is
+ * called with how much is done, from 0 to 1.
+ */
+export const backUp = (name: string | undefined, onProgress: (done: number) => void) =>
+  invoke<BackupReport>("back_up", { name, onProgress: new Channel<number>(onProgress) });
 
-export const restoreBackup = (name: string, id: string) =>
-  invoke<RestoreReport>("restore_backup", { name, id });
+/** Restores from SaveShip's own backup folder, or from another one if `folder` is given. */
+export const restoreBackup = (name: string, id: string, folder?: string) =>
+  invoke<RestoreReport>("restore_backup", { name, id, folder });
+
+/** Lists every backup of one game, or the newest of each game if no name is given. */
+export const lookInFolder = (folder: string, name?: string) =>
+  invoke<FolderContents>("look_in_folder", { folder, name });
 
 export const addGame = (name: string, path: string) => invoke<void>("add_game", { name, path });
 

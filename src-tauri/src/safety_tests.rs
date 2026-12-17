@@ -1,13 +1,17 @@
 //! Runs the real Ludusavi on fake saves in a temp folder. The game list is turned off
 //! or replaced by a fake one, and there are no roots, so real saves are never looked at.
 
+use std::cell::RefCell;
+use std::collections::BTreeMap;
 use std::fs;
 use std::os::windows::fs::OpenOptionsExt;
 use std::path::{Path, PathBuf};
+use std::time::SystemTime;
 
 use crate::cloud_games::Platforms;
 use crate::library::Game;
 use crate::ludusavi::Ludusavi;
+use crate::other_folders::{Effect, FoundBackup};
 use crate::running_games::{GameMatcher, Programs};
 use crate::settings::Settings;
 
@@ -541,4 +545,337 @@ fn uses_a_default_backup_folder_only_the_first_time() {
     assert!(!default.exists());
     assert!(pc.ludusavi.back_up(None).is_err());
     assert!(!default.exists());
+}
+
+#[test]
+fn backing_up_every_game_reports_progress() {
+    let pc = FakePc::with_cloud_game("progress");
+    let progress = RefCell::new(Vec::new());
+    let back_up = || {
+        progress.borrow_mut().clear();
+        let add = |done| progress.borrow_mut().push(done);
+        pc.ludusavi.back_up_with_progress(None, add).unwrap()
+    };
+    assert_eq!(back_up().backed_up, [CLOUD_GAME, GAME]);
+    assert_eq!(*progress.borrow(), [0.0, 0.5, 1.0]);
+
+    // Games without changes are left alone.
+    pc.write("slot1.sav", "version 2");
+    let report = back_up();
+    assert_eq!(report.backed_up, [GAME]);
+    assert_eq!(report.unchanged, [CLOUD_GAME]);
+    assert_eq!(*progress.borrow(), [0.0, 1.0]);
+
+    // An open save is still reported, and doesn't stop the other game.
+    pc.write("slot1.sav", "version 3");
+    pc.write_cloud_save("cloud 2");
+    let running_game = fs::OpenOptions::new()
+        .read(true)
+        .share_mode(0)
+        .open(pc.folder.join("cloud saves/cloud.sav"))
+        .unwrap();
+    let report = back_up();
+    drop(running_game);
+    assert_eq!(report.failed, [CLOUD_GAME]);
+    assert_eq!(report.backed_up, [GAME]);
+}
+
+// ---------- Restoring from another folder ----------
+
+/// Every file in a folder, with its content and when it was last changed.
+fn snapshot(folder: &Path) -> BTreeMap<PathBuf, (Vec<u8>, SystemTime)> {
+    let mut files = BTreeMap::new();
+    for entry in fs::read_dir(folder).unwrap().flatten() {
+        let path = entry.path();
+        if path.is_dir() {
+            files.extend(snapshot(&path));
+        } else {
+            let modified = entry.metadata().unwrap().modified().unwrap();
+            files.insert(path.clone(), (fs::read(&path).unwrap(), modified));
+        }
+    }
+    files
+}
+
+impl FakePc {
+    /// Backs everything up into a different folder, as if by an older PC. Afterwards
+    /// SaveShip uses its own, still empty, backup folder again.
+    fn old_pc_backups(&self) -> PathBuf {
+        let old = self.folder.join("[old] {pc} (1)");
+        fs::create_dir_all(&old).unwrap();
+        self.ludusavi.set_backup_folder(old.clone()).unwrap();
+        self.ludusavi.back_up(None).unwrap();
+        self.use_own_backup_folder();
+        old
+    }
+
+    fn use_own_backup_folder(&self) {
+        let own = self.folder.join("backups");
+        self.ludusavi.set_backup_folder(own).unwrap();
+    }
+
+    /// The newest backup of every game in a folder.
+    fn look(&self, folder: &Path) -> Vec<FoundBackup> {
+        self.ludusavi.look_in_folder(folder, None).unwrap().backups
+    }
+}
+
+#[test]
+fn restoring_from_another_folder_can_be_undone() {
+    let pc = FakePc::new("other-folder");
+    let old_pc = pc.old_pc_backups();
+    pc.write("slot1.sav", "version 2, never backed up");
+    let before = snapshot(&old_pc);
+
+    let found = pc.look(&old_pc);
+    assert_eq!(found.len(), 1, "{found:?}");
+    assert_eq!(found[0].game, GAME);
+    assert_eq!(found[0].bytes, 9);
+    assert_eq!(found[0].folders, [pc.saves.to_string_lossy()]);
+    assert_eq!(found[0].effect, Effect::Replaces);
+    assert_eq!(found[0].problem, None);
+    assert_eq!(pc.read("slot1.sav"), "version 2, never backed up");
+    assert!(pc.ids().is_empty(), "looking backs up nothing");
+
+    let report = pc.ludusavi.restore_from(&old_pc, GAME, &found[0].id);
+    let report = report.unwrap();
+    assert!(report.complete);
+    assert_eq!(pc.read("slot1.sav"), "version 1");
+    assert!(snapshot(&old_pc) == before, "the other folder is untouched");
+    assert_eq!(pc.look(&old_pc)[0].effect, Effect::Nothing);
+
+    // The safety backup is in SaveShip's own folder, so the normal undo works.
+    let undo = report.undo_id.unwrap();
+    assert!(pc.ids().contains(&undo));
+    pc.ludusavi.restore(GAME, &undo).unwrap();
+    assert_eq!(pc.read("slot1.sav"), "version 2, never backed up");
+}
+
+#[test]
+fn lists_every_version_of_one_game_but_only_the_newest_of_all_games() {
+    let pc = FakePc::with_cloud_game("versions");
+    let old_pc = pc.old_pc_backups();
+    pc.ludusavi.set_backup_folder(old_pc.clone()).unwrap();
+    pc.write("slot1.sav", "version 2, longer");
+    let newest = pc.back_up();
+    pc.use_own_backup_folder();
+
+    let all = pc.look(&old_pc);
+    let games: Vec<&str> = all.iter().map(|found| found.game.as_str()).collect();
+    assert_eq!(games, [CLOUD_GAME, GAME]);
+    assert_eq!(all[1].id, newest);
+    assert_eq!(all[1].bytes, 17);
+
+    let one = pc.ludusavi.look_in_folder(&old_pc, Some(GAME)).unwrap();
+    let sizes: Vec<u64> = one.backups.iter().map(|found| found.bytes).collect();
+    assert_eq!(sizes, [17, 9], "newest first");
+    let oldest = &one.backups[1];
+    assert_eq!(oldest.effect, Effect::Replaces);
+    pc.ludusavi.restore_from(&old_pc, GAME, &oldest.id).unwrap();
+    assert_eq!(pc.read("slot1.sav"), "version 1");
+}
+
+#[test]
+fn also_accepts_the_folder_of_a_single_game() {
+    let pc = FakePc::with_cloud_game("one-game-folder");
+    let old_pc = pc.old_pc_backups();
+
+    let found = pc.ludusavi.look_in_folder(&old_pc.join(GAME), None);
+    let found = found.unwrap();
+    assert_eq!(found.folder, old_pc);
+    assert_eq!(found.backups.len(), 1);
+    assert_eq!(found.backups[0].game, GAME);
+
+    let look = |game| pc.ludusavi.look_in_folder(&old_pc.join(CLOUD_GAME), game);
+    assert!(look(Some(CLOUD_GAME)).is_ok());
+    let error = look(Some(GAME)).unwrap_err();
+    assert!(error.contains("No backups of Test Quest"), "{error}");
+}
+
+#[test]
+fn explains_when_a_folder_has_no_backups() {
+    let pc = FakePc::new("unrelated");
+    let unrelated = pc.folder.join("holiday pictures");
+    fs::create_dir_all(unrelated.join("beach")).unwrap();
+    let look = || pc.ludusavi.look_in_folder(&unrelated, None).unwrap_err();
+    assert!(look().contains("No backups were found"), "empty folders");
+
+    fs::write(unrelated.join("beach/sea.jpg"), "waves").unwrap();
+    // Only looks like one of Ludusavi's files.
+    fs::write(unrelated.join("mapping.yaml"), "name: [").unwrap();
+    let before = snapshot(&unrelated);
+    assert!(look().contains("No backups were found"), "other files");
+    assert!(snapshot(&unrelated) == before);
+
+    fs::remove_dir_all(&unrelated).unwrap();
+    assert!(look().contains("can't be found"), "missing folder");
+}
+
+/// One game's save is held open, so it can't be backed up. The others still go ahead.
+#[test]
+fn one_game_that_fails_does_not_stop_the_others() {
+    let pc = FakePc::with_cloud_game("several");
+    let old_pc = pc.old_pc_backups();
+    pc.write("slot1.sav", "version 2");
+    pc.write_cloud_save("cloud 2");
+    let found = pc.look(&old_pc);
+    assert_eq!(found.len(), 2);
+
+    let running_game = fs::OpenOptions::new()
+        .read(true)
+        .share_mode(0)
+        .open(pc.folder.join("cloud saves/cloud.sav"))
+        .unwrap();
+    let results: Vec<_> = found
+        .iter()
+        .map(|backup| pc.ludusavi.restore_from(&old_pc, &backup.game, &backup.id))
+        .collect();
+    drop(running_game);
+
+    let error = results[0].as_ref().unwrap_err();
+    assert!(error.contains("Nothing was restored"), "{error}");
+    assert_eq!(pc.read_cloud_save(), "cloud 2");
+    let report = results[1].as_ref().unwrap();
+    assert!(report.complete && report.undo_id.is_some());
+    assert_eq!(pc.read("slot1.sav"), "version 1");
+}
+
+/// Ludusavi doesn't know the game on this PC, so there can't be a safety backup.
+#[test]
+fn refuses_to_replace_an_unknown_games_save_from_another_folder() {
+    let pc = FakePc::new("other-unknown");
+    let old_pc = pc.old_pc_backups();
+    pc.write("slot1.sav", "version 2");
+    let path = pc.saves.to_string_lossy();
+    pc.ludusavi.remove_added_path(GAME, &path).unwrap();
+
+    let id = &pc.look(&old_pc)[0].id;
+    let error = pc.ludusavi.restore_from(&old_pc, GAME, id).unwrap_err();
+    assert!(error.contains("couldn't be backed up first"), "{error}");
+    assert_eq!(pc.read("slot1.sav"), "version 2");
+
+    // With nothing to replace, it is safe.
+    fs::remove_dir_all(&pc.saves).unwrap();
+    assert_eq!(pc.look(&old_pc)[0].effect, Effect::Adds);
+    let report = pc.ludusavi.restore_from(&old_pc, GAME, id).unwrap();
+    assert!(report.complete);
+    assert_eq!(report.undo_id, None);
+    assert_eq!(pc.read("slot1.sav"), "version 1");
+}
+
+#[test]
+fn refuses_to_restore_from_another_folder_without_a_backup_folder() {
+    let pc = FakePc::new("other-no-own");
+    let old_pc = pc.old_pc_backups();
+    let id = pc.look(&old_pc).remove(0).id;
+    pc.write("slot1.sav", "version 2");
+    fs::remove_dir_all(pc.folder.join("backups")).unwrap();
+
+    assert!(pc.ludusavi.look_in_folder(&old_pc, None).is_err());
+    assert!(pc.ludusavi.restore_from(&old_pc, GAME, &id).is_err());
+    assert_eq!(pc.read("slot1.sav"), "version 2");
+    assert!(!pc.folder.join("backups").exists());
+}
+
+#[test]
+fn refuses_a_damaged_backup_in_another_folder() {
+    let pc = FakePc::new("other-damaged");
+    let old_pc = pc.old_pc_backups();
+    pc.write("slot1.sav", "version 2");
+    fs::remove_file(find_file(&old_pc, "slot1.sav").unwrap()).unwrap();
+
+    let found = pc.look(&old_pc).remove(0);
+    assert!(found.problem.unwrap().contains("missing or damaged"));
+    assert!(pc.ludusavi.restore_from(&old_pc, GAME, &found.id).is_err());
+    assert_eq!(pc.read("slot1.sav"), "version 2");
+}
+
+/// Left alone, Ludusavi would put these saves in someone else's user folder.
+#[test]
+fn refuses_saves_of_another_windows_user() {
+    let pc = FakePc::new("other-user");
+    let old_pc = pc.old_pc_backups();
+    let mapping = find_file(&old_pc, "mapping.yaml").unwrap();
+    let here = pc.saves.to_string_lossy().replace('\\', "/");
+    let theirs = "C:/Users/saveship-nobody/Saves";
+    let text = fs::read_to_string(&mapping).unwrap();
+    assert!(text.contains(&here));
+    fs::write(&mapping, text.replace(&here, theirs)).unwrap();
+
+    let found = pc.look(&old_pc).remove(0);
+    assert_eq!(found.folders, [theirs.replace('/', "\\")], "shows where");
+    let error = pc.ludusavi.restore_from(&old_pc, GAME, &found.id);
+    assert_eq!(error.unwrap_err(), found.problem.unwrap());
+    assert!(!Path::new("C:/Users/saveship-nobody").exists());
+}
+
+/// Picking SaveShip's own folder has to protect the chosen backup from the limit too.
+#[test]
+fn picking_its_own_backup_folder_is_just_as_safe() {
+    let pc = FakePc::new("own-folder");
+    let oldest = pc.back_up();
+    for version in 2..=10 {
+        pc.write("slot1.sav", &format!("version {version}"));
+        pc.back_up();
+    }
+    pc.write("slot1.sav", "version 11");
+
+    let own = pc.folder.join("BACKUPS"); // Windows ignores upper and lower case.
+    let report = pc.ludusavi.restore_from(&own, GAME, &oldest).unwrap();
+    assert_eq!(pc.read("slot1.sav"), "version 1");
+    assert!(pc.ids().contains(&oldest));
+    let mapping = find_file(&own, "mapping.yaml").unwrap();
+    let mapping = fs::read_to_string(mapping).unwrap();
+    assert!(!mapping.contains("locked: true"), "unlocked again");
+
+    pc.ludusavi.restore(GAME, &report.undo_id.unwrap()).unwrap();
+    assert_eq!(pc.read("slot1.sav"), "version 11");
+}
+
+/// With its default settings, Ludusavi itself makes backups named "." and can make zips.
+#[test]
+fn restores_backups_made_by_ludusavi_itself() {
+    let pc = FakePc::new("ludusavi-made");
+    for format in ["simple", "zip"] {
+        let folder = pc.folder.join(format);
+        pc.write("slot1.sav", "version 1");
+        pc.ludusavi
+            .run_api(&[
+                "backup",
+                "--force",
+                "--api",
+                "--format",
+                format,
+                "--full-limit",
+                "1",
+                "--path",
+                &folder.to_string_lossy(),
+            ])
+            .unwrap();
+        pc.write("slot1.sav", "version 2");
+        let before = snapshot(&folder);
+
+        let found = pc.look(&folder).remove(0);
+        assert_eq!(found.problem, None, "{format}");
+        let report = pc.ludusavi.restore_from(&folder, GAME, &found.id);
+        assert!(report.unwrap().undo_id.is_some());
+        assert_eq!(pc.read("slot1.sav"), "version 1", "{format}");
+        assert!(snapshot(&folder) == before, "{format}");
+    }
+}
+
+#[test]
+fn the_cloud_setting_does_not_affect_restoring_from_a_folder() {
+    let pc = FakePc::with_cloud_game("other-cloud");
+    let old_pc = pc.old_pc_backups();
+    pc.skip_cloud_games(STEAM);
+    pc.write_cloud_save("cloud 2, never backed up");
+
+    let found = pc.look(&old_pc).remove(0);
+    assert_eq!(found.game, CLOUD_GAME);
+    let report = pc.ludusavi.restore_from(&old_pc, CLOUD_GAME, &found.id);
+    assert_eq!(pc.read_cloud_save(), "cloud 1");
+    let undo = report.unwrap().undo_id.unwrap();
+    pc.ludusavi.restore(CLOUD_GAME, &undo).unwrap();
+    assert_eq!(pc.read_cloud_save(), "cloud 2, never backed up");
 }

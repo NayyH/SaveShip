@@ -73,7 +73,7 @@ export function SettingsDialog(props: Props) {
 
   if (!settings) {
     return (
-      <Dialog className="settings" label="Settings" onClose={onClose}>
+      <Dialog className="settings" label="Settings" onClose={onClose} easyClose>
         <h2>Settings</h2>
         <p role="status">{error ?? "Loading…"}</p>
       </Dialog>
@@ -91,7 +91,7 @@ export function SettingsDialog(props: Props) {
   const keepChoices = [...new Set([...KEEP_CHOICES, settings.keepBackups])].sort((a, b) => a - b);
 
   return (
-    <Dialog className="settings" label="Settings" onClose={onClose}>
+    <Dialog className="settings" label="Settings" onClose={onClose} easyClose>
       <h2>Settings</h2>
       {error && (
         <p className="notice error" role="alert">
@@ -195,9 +195,6 @@ export function SettingsDialog(props: Props) {
 
       <div className="dialog-end">
         <button onClick={onShowAbout}>About and licenses</button>
-        <form method="dialog">
-          <button>Close</button>
-        </form>
       </div>
     </Dialog>
   );

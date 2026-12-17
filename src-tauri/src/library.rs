@@ -295,7 +295,7 @@ impl Ludusavi {
 }
 
 /// "Removed" files are only in the newest backup, not on this PC.
-fn has_saves(game: &ApiGame) -> bool {
+pub fn has_saves(game: &ApiGame) -> bool {
     game.items().any(|(_, item)| item.change != Change::Removed)
 }
 
