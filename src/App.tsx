@@ -1,27 +1,22 @@
-import { useCallback, useEffect, useRef, useState } from "react";
+import { useCallback, useEffect, useRef, useState, type MouseEvent } from "react";
 import { About } from "./About";
 import { AddGame } from "./AddGame";
 import * as api from "./api";
-import type { FolderContents, FoundBackup, Game, Library } from "./api";
+import type { Backup, FolderContents, FoundBackup, Game, Library } from "./api";
 import { ConfirmDialog } from "./ConfirmDialog";
-import { FilterPanel } from "./FilterPanel";
-import {
-  countFilters,
-  filterAndSort,
-  hasSaves,
-  NO_FILTERS,
-  SORT_LABELS,
-  type Filters,
-  type Sort,
-} from "./filters";
+import { hasSaves, isLeftOut, searchAndSort, SORT_LABELS, type Sort } from "./filters";
 import { countGames, formatBytes, formatDate } from "./format";
 import { GameCard, GameRow } from "./GameCard";
 import { GameDetails } from "./GameDetails";
+import { GameMenu, type GameActions } from "./GameMenu";
+import { LocationsDialog } from "./LocationsDialog";
+import { ProgramDialog } from "./ProgramDialog";
 import { ProgressBar, toPercent, type Progress } from "./ProgressBar";
 import { RestoreDialog } from "./RestoreDialog";
 import { SettingsDialog } from "./SettingsDialog";
 import { usePosters } from "./usePosters";
 import { useSaved } from "./useSaved";
+import { ViewBar } from "./ViewBar";
 import "./App.css";
 
 const NO_GAMES: Game[] = [];
@@ -33,6 +28,14 @@ interface Notice {
   lines?: string[];
   error?: boolean;
   action?: { label: string; run: () => void };
+}
+
+/** A restore to warn about. Without a backup, a folder is chosen next. */
+interface PlannedRestore {
+  game?: Game;
+  backup?: Backup;
+  /** Lets the user pick another backup in the warning. */
+  canPick?: boolean;
 }
 
 interface RestoreChoice {
@@ -51,16 +54,24 @@ export default function App() {
   const [progress, setProgress] = useState<Progress | null>(null);
   const [notice, setNotice] = useState<Notice | null>(null);
   const [search, setSearch] = useState("");
-  const [showFilters, setShowFilters] = useState(false);
-  // Filters start empty at every launch, so no game seems to have disappeared.
-  const [filters, setFilters] = useState<Filters>(NO_FILTERS);
+
   const [sort, setSort] = useSaved("sort", SORTS, "name");
   const [view, setView] = useSaved("view", ["grid", "list"], "grid");
+  const [excluded, setExcluded] = useSaved("excluded", ["hide", "show"], "hide");
   const [openGame, setOpenGame] = useState<string | null>(null);
-  /** The name to start with while adding a folder, or null when not adding. */
-  const [addingTo, setAddingTo] = useState<string | null>(null);
+  const [addingGame, setAddingGame] = useState(false);
+  /** The game to change the save locations of. */
+  const [locationsFor, setLocationsFor] = useState<string | null>(null);
   /** The number of backups each game keeps, while asking whether to back up every game. */
   const [askingBackUpAll, setAskingBackUpAll] = useState<{ keepBackups: number } | null>(null);
+  /** What to restore, while warning about it. */
+  const [askingRestore, setAskingRestore] = useState<PlannedRestore | null>(null);
+  /** The game that was right-clicked, and where. */
+  const [menu, setMenu] = useState<{ name: string; x: number; y: number } | null>(null);
+  /** The game to exclude, while warning that its backups are removed. */
+  const [askingExclude, setAskingExclude] = useState<Game | null>(null);
+  /** The game to choose a program for. */
+  const [programFor, setProgramFor] = useState<string | null>(null);
   /** What was found in a folder to restore from, until the user confirms or cancels. */
   const [found, setFound] = useState<{ contents: FolderContents; onlyGame?: string } | null>(null);
   const [showSettings, setShowSettings] = useState(false);
@@ -77,11 +88,22 @@ export default function App() {
     return next;
   }, []);
 
+  /** Finds the games' programs in the background. Only automatic backups depend on it. */
+  const findPrograms = useCallback(async () => {
+    try {
+      await api.findPrograms();
+      await refresh();
+    } catch (reason) {
+      console.error("Looking for programs failed:", reason);
+    }
+  }, [refresh]);
+
   const scan = useCallback(async () => {
     setScanning(true);
     try {
       await api.scanLibrary();
       await refresh();
+      void findPrograms();
     } catch (reason) {
       setNotice({
         error: true,
@@ -90,7 +112,7 @@ export default function App() {
     } finally {
       setScanning(false);
     }
-  }, [refresh]);
+  }, [refresh, findPrograms]);
 
   // Show the last scan right away, then look for changes.
   // StrictMode runs effects twice in development. The ref keeps it to one scan.
@@ -131,12 +153,24 @@ export default function App() {
 
   async function chooseBackupFolder(): Promise<boolean> {
     const folder = await api.pickFolder("Choose where to keep your backups");
-    if (!folder) return false;
+    return folder !== null && saveBackupFolder(folder);
+  }
+
+  /** Backups that were already made stay where they are. */
+  async function saveBackupFolder(folder: string): Promise<boolean> {
+    const before = library?.backupFolder;
     let saved = false;
     await perform("Opening the backup folder…", async () => {
       await api.setBackupFolder(folder);
       saved = true;
-      return { text: `Backups will be kept in ${folder}.` };
+      // Rust tidies up a typed folder, so show what was really saved.
+      const { backupFolder } = await api.getSettings();
+      const moved = before && before !== backupFolder;
+      return {
+        text:
+          `Backups will be kept in ${backupFolder}.` +
+          (moved ? ` Backups you already made stay in ${before}.` : ""),
+      };
     });
     // Compares the saves with the backups in the new folder.
     if (saved) void scan();
@@ -164,7 +198,7 @@ export default function App() {
   async function backUp(name?: string) {
     if (!library?.backupFolder && !(await chooseBackupFolder())) return;
     setProgress("unknown");
-    await perform(name ? "Backing up…" : "Checking which saves changed…", async () => {
+    await perform(name ? `Backing up ${name}…` : "Checking which saves changed…", async () => {
       const report = await api.backUp(name, (done) => {
         setBusy("Backing up every game…");
         setProgress(done);
@@ -176,10 +210,10 @@ export default function App() {
         };
       }
       if (name) {
-        if (report.backedUp.length > 0) return { text: "Backed up." };
+        if (report.backedUp.length > 0) return { text: `Backed up ${name}.` };
         return report.unchanged.length > 0
-          ? { text: "Nothing changed since the last backup, so there was nothing to do." }
-          : { error: true, text: "No saves were found to back up." };
+          ? { text: `${name} hasn't changed since its last backup, so there was nothing to do.` }
+          : { error: true, text: `No saves of ${name} were found to back up.` };
       }
       const unchanged = report.unchanged.length;
       const skipped = report.skipped.length;
@@ -187,7 +221,7 @@ export default function App() {
         text:
           `Backed up ${countGames(report.backedUp.length)}.` +
           (unchanged > 0 ? ` ${countGames(unchanged)} had no changes.` : "") +
-          (skipped > 0 ? ` Skipped ${countGames(skipped)} with cloud saves.` : ""),
+          (skipped > 0 ? ` ${countGames(skipped)} excluded.` : ""),
       };
     });
   }
@@ -243,21 +277,22 @@ export default function App() {
     });
   }
 
-  async function folderAdded(name: string) {
-    setAddingTo(null);
+  async function gameAdded(name: string) {
+    setAddingGame(false);
     setOpenGame(name);
-    await perform("Looking for saves…", async () => {
-      const game = (await refresh()).games.find((game) => game.name === name);
-      return game && hasSaves(game)
-        ? { text: `Folder added. ${name}: ${formatBytes(game.saveBytes)}.` }
-        : { text: "Folder added, but it's empty right now." };
-    });
+    await locationsSaved(name, "Game added.");
+    void findPrograms();
   }
 
-  const removeFolder = (name: string, path: string) =>
-    perform("Removing the folder…", async () => {
-      await api.removeAddedPath(name, path);
-      return { text: "Folder removed. Its saves and backups are still there." };
+  const locationsSaved = (name: string, done: string) =>
+    perform("Looking for saves…", async () => {
+      const game = (await refresh()).games.find((game) => game.name === name);
+      return {
+        text:
+          game && hasSaves(game)
+            ? `${done} ${name} has ${formatBytes(game.saveBytes)} of saves.`
+            : `${done} No saves of ${name} were found yet.`,
+      };
     });
 
   const setProgram = (name: string, program: string | null) =>
@@ -266,14 +301,63 @@ export default function App() {
       return {
         text: program
           ? `SaveShip will back up ${name} after that program closes.`
-          : "SaveShip will look for the game by its folder name again.",
+          : "SaveShip will look for the program by itself again.",
       };
     });
 
-  async function chooseProgram(name: string) {
-    const program = await api.pickProgram();
-    if (program) await setProgram(name, program);
+  async function exportBackups() {
+    const today = new Date().toLocaleDateString("sv"); // Sweden writes 2026-12-31.
+    const file = await api.pickZipToSave(`SaveShip backups ${today}.zip`);
+    if (!file) return;
+    setShowSettings(false);
+    setProgress("unknown");
+    await perform("Exporting your backups…", async () => {
+      const count = await api.exportBackups(file, setProgress);
+      return {
+        text: `Exported the backups of ${countGames(count)} to ${file}. To restore from it, unzip it first.`,
+      };
+    });
   }
+
+  const include = (name: string) =>
+    perform("Saving…", async () => {
+      await api.setExcluded(name, false);
+      return { text: `${name} will be backed up again.` };
+    });
+
+  /** Stops backing up a game, and moves its backups to the Recycle Bin. */
+  const exclude = ({ name, backups }: Game) =>
+    perform("Excluding the game…", async () => {
+      await api.setExcluded(name, true);
+      let text = `${name} is excluded now.`;
+      if (backups.length > 0) {
+        try {
+          await api.removeBackups(name);
+        } catch (reason) {
+          throw `${text} But its backups couldn't be removed. ${reason}`;
+        }
+        text += " Its backups are in the Recycle Bin.";
+      }
+      if (excluded === "hide") {
+        // Nothing behind the game's window can be used while it's open, so close it too.
+        setOpenGame(null);
+        text += " To see the game again, turn on “Show Excluded Games”.";
+      }
+      // Undo can't bring the backups back, so don't offer it then.
+      const undo = { label: "Undo", run: () => void include(name) };
+      return { text, action: backups.length > 0 ? undefined : undo };
+    });
+
+  /** What the right-click menu and the text-only list can do with a game. */
+  const actionsFor = (game: Game): GameActions => ({
+    onBackUp: () => void backUp(game.name),
+    onRestore: () => setAskingRestore({ game, backup: game.backups[0], canPick: true }),
+    onToggleExcluded: () => {
+      if (game.excluded) void include(game.name);
+      else if (game.backups.length > 0) setAskingExclude(game);
+      else void exclude(game);
+    },
+  });
 
   const setPoster = (game: Game, image: string | null) =>
     perform("Saving the poster…", async () => {
@@ -293,17 +377,27 @@ export default function App() {
   }
 
   const backupsKnown = !library?.backupProblem;
-  const activeFilters = backupsKnown ? filters : { ...filters, status: NO_FILTERS.status };
-  const filterCount = countFilters(activeFilters);
-  const visible = filterAndSort(games, search, activeFilters, sort);
+  const matching = searchAndSort(games, search, sort);
+  const visible = excluded === "show" ? matching : matching.filter((game) => !isLeftOut(game));
+  const hiddenMatches = matching.length - visible.length;
+  const excludedCount = games.filter(isLeftOut).length;
   const totalBytes = games.reduce((sum, game) => sum + game.saveBytes, 0);
   const selected = games.find((game) => game.name === openGame);
+  const menuGame = games.find((game) => game.name === menu?.name);
 
   const busyText =
     busy && typeof progress === "number" ? `${busy} ${toPercent(progress)}%` : busy;
 
   const noticeBox = notice && (
     <div className={notice.error ? "notice error" : "notice"} role={notice.error ? "alert" : "status"}>
+      <button
+        className="icon-button dismiss"
+        aria-label="Dismiss"
+        title="Dismiss"
+        onClick={() => setNotice(null)}
+      >
+        ×
+      </button>
       <span className="selectable">{notice.text}</span>
       {notice.lines?.map((line) => (
         <span key={line} className="selectable">
@@ -337,9 +431,7 @@ export default function App() {
           value={search}
           onChange={(event) => setSearch(event.target.value)}
         />
-        <button aria-expanded={showFilters} onClick={() => setShowFilters(!showFilters)}>
-          Filter and sort{filterCount > 0 && ` (${filterCount})`}
-        </button>
+
         <button
           className="primary"
           onClick={() => void askBackUpAll()}
@@ -347,10 +439,10 @@ export default function App() {
         >
           Back up
         </button>
-        <button onClick={() => void chooseRestoreFolder()} disabled={busy !== null || !library}>
+        <button onClick={() => setAskingRestore({})} disabled={busy !== null || !library}>
           Restore
         </button>
-        <button onClick={() => setAddingTo("")} disabled={busy !== null}>
+        <button onClick={() => setAddingGame(true)} disabled={busy !== null}>
           Add game
         </button>
         <button onClick={() => void scan()} disabled={scanning || busy !== null}>
@@ -364,20 +456,22 @@ export default function App() {
         >
           <Gear />
         </button>
+        <ViewBar
+          backupFolder={library?.backupFolder ?? null}
+          canChangeFolder={library !== null && busy === null}
+          onBackupFolder={(folder) => void saveBackupFolder(folder)}
+          onChooseFolder={() => void chooseBackupFolder()}
+          sort={sort}
+          listView={listView}
+          showExcluded={excluded === "show"}
+          onSort={setSort}
+          onListView={(on) => setView(on ? "list" : "grid")}
+          onShowExcluded={(on) => setExcluded(on ? "show" : "hide")}
+        />
+        {!selected && noticeBox}
       </header>
 
       <main>
-        {showFilters && (
-          <FilterPanel
-            filters={activeFilters}
-            sort={sort}
-            listView={listView}
-            backupsKnown={backupsKnown}
-            onFilters={setFilters}
-            onSort={setSort}
-            onListView={(on) => setView(on ? "list" : "grid")}
-          />
-        )}
         {library?.backupProblem ? (
           <div className="notice error" role="alert">
             <span className="selectable">{library.backupProblem}</span>
@@ -403,7 +497,6 @@ export default function App() {
             </div>
           )
         )}
-        {!selected && noticeBox}
         {library?.incomplete && (
           <div className="notice">
             Ludusavi couldn't read some games' saves, so a few sizes may be wrong.
@@ -424,23 +517,38 @@ export default function App() {
         )}
         {games.length > 0 && visible.length === 0 && (
           <div className="empty">
-            <h2>No games match</h2>
-            <button
-              onClick={() => {
-                setSearch("");
-                setFilters(NO_FILTERS);
-              }}
-            >
-              Show every game
-            </button>
+            {hiddenMatches > 0 ? (
+              <>
+                <h2>Only excluded games match</h2>
+                <button onClick={() => setExcluded("show")}>Show Excluded Games</button>
+              </>
+            ) : (
+              <>
+                <h2>No games match</h2>
+                <button onClick={() => setSearch("")}>Clear search</button>
+              </>
+            )}
           </div>
         )}
 
         <ul className={listView ? "list" : "grid"}>
           {visible.map((game) => {
-            const shared = { game, backupsKnown, onOpen: () => openDetails(game.name) };
+            const shared = {
+              game,
+              backupsKnown,
+              onOpen: () => openDetails(game.name),
+              onContextMenu: (event: MouseEvent) => {
+                event.preventDefault();
+                setMenu({ name: game.name, x: event.clientX, y: event.clientY });
+              },
+            };
             return listView ? (
-              <GameRow key={game.name} {...shared} />
+              <GameRow
+                key={game.name}
+                {...shared}
+                busy={busy !== null}
+                actions={actionsFor(game)}
+              />
             ) : (
               <GameCard key={game.name} {...shared} poster={posters[game.name]} />
             );
@@ -448,6 +556,16 @@ export default function App() {
         </ul>
       </main>
 
+      {menu && menuGame && (
+        <GameMenu
+          key={`${menu.name} ${menu.x} ${menu.y}`}
+          {...menu}
+          {...actionsFor(menuGame)}
+          game={menuGame}
+          busy={busy !== null}
+          onClose={() => setMenu(null)}
+        />
+      )}
       {selected && (
         <GameDetails
           key={selected.name}
@@ -457,23 +575,32 @@ export default function App() {
           busy={busyText}
           notice={noticeBox}
           onBackUp={() => void backUp(selected.name)}
-          onRestore={({ id, when }) => void restore([{ name: selected.name, id, when }])}
-          onRestoreFromFolder={() => void chooseRestoreFolder(selected.name)}
-          onAddFolder={() => setAddingTo(selected.name)}
-          onRemoveFolder={(path) => void removeFolder(selected.name, path)}
-          onChooseProgram={() => void chooseProgram(selected.name)}
+          onRestore={(backup) => setAskingRestore({ game: selected, backup })}
+          onRestoreFromFolder={() => setAskingRestore({ game: selected })}
+          onEditLocations={() => setLocationsFor(selected.name)}
+          onToggleExcluded={actionsFor(selected).onToggleExcluded}
+          onChooseProgram={() => setProgramFor(selected.name)}
           onForgetProgram={() => void setProgram(selected.name, null)}
           onChoosePoster={() => void choosePoster(selected)}
           onRemovePoster={() => void setPoster(selected, null)}
           onClose={() => setOpenGame(null)}
         />
       )}
-      {addingTo !== null && (
+      {addingGame && (
         <AddGame
-          initialName={addingTo}
           knownNames={games.map((game) => game.name)}
-          onAdded={(name) => void folderAdded(name)}
-          onClose={() => setAddingTo(null)}
+          onAdded={(name) => void gameAdded(name)}
+          onClose={() => setAddingGame(false)}
+        />
+      )}
+      {locationsFor !== null && (
+        <LocationsDialog
+          game={locationsFor}
+          onSaved={() => {
+            setLocationsFor(null);
+            void locationsSaved(locationsFor, "Save locations changed.");
+          }}
+          onClose={() => setLocationsFor(null)}
         />
       )}
       {askingBackUpAll && (
@@ -492,7 +619,53 @@ export default function App() {
             Only the newest {askingBackUpAll.keepBackups} backups of each game are kept, so older
             ones may be deleted.
           </p>
+          {excludedCount > 0 && <p>Excluded: {countGames(excludedCount)}.</p>}
         </ConfirmDialog>
+      )}
+      {askingExclude && (
+        <ConfirmDialog
+          title={`Exclude ${askingExclude.name}?`}
+          onCancel={() => setAskingExclude(null)}
+          onContinue={() => {
+            setAskingExclude(null);
+            void exclude(askingExclude);
+          }}
+        >
+          <p>
+            It won't be backed up anymore, and all its backups ({askingExclude.backups.length}) are
+            moved to the Recycle Bin.
+          </p>
+          {hasSaves(askingExclude) ? (
+            <p>Your current save stays as it is.</p>
+          ) : (
+            <p>
+              <strong>This game has no save on this PC, so these backups are the only copy.</strong>
+            </p>
+          )}
+        </ConfirmDialog>
+      )}
+      {askingRestore && (
+        <RestoreWarning
+          {...askingRestore}
+          onPick={(backup) => setAskingRestore({ ...askingRestore, backup })}
+          onCancel={() => setAskingRestore(null)}
+          onContinue={() => {
+            const { game, backup } = askingRestore;
+            setAskingRestore(null);
+            if (game && backup) void restore([{ name: game.name, id: backup.id, when: backup.when }]);
+            else void chooseRestoreFolder(game?.name);
+          }}
+        />
+      )}
+      {programFor !== null && (
+        <ProgramDialog
+          game={programFor}
+          onChoose={(program) => {
+            setProgramFor(null);
+            void setProgram(programFor, program);
+          }}
+          onClose={() => setProgramFor(null)}
+        />
       )}
       {found && (
         <RestoreDialog
@@ -505,6 +678,8 @@ export default function App() {
       {showSettings && (
         <SettingsDialog
           onChooseFolder={changeBackupFolder}
+          canExport={busy === null}
+          onExport={() => void exportBackups()}
           onKeyChanged={retryMissing}
           onCloudChanged={() => void refresh().catch(() => undefined)}
           onShowAbout={() => setShowAbout(true)}
@@ -514,6 +689,73 @@ export default function App() {
       {showAbout && <About onClose={() => setShowAbout(false)} />}
       {progress !== null && <ProgressBar progress={progress} label={busy ?? "Working…"} />}
     </>
+  );
+}
+
+/** Without a game, several games are restored. */
+interface RestoreWarningProps extends PlannedRestore {
+  onPick: (backup: Backup) => void;
+  onContinue: () => void;
+  onCancel: () => void;
+}
+
+/** Says what a restore overwrites, before anything else happens. */
+function RestoreWarning(props: RestoreWarningProps) {
+  const { game, backup, canPick, onPick, onContinue, onCancel } = props;
+  if (!game) {
+    return (
+      <ConfirmDialog title="Restore saves?" onContinue={onContinue} onCancel={onCancel}>
+        <p>
+          Restoring overwrites the current save of every game you choose. Each one is backed up
+          first, so you can undo this.
+        </p>
+        <p>Next, choose the folder with your backups, and then the games.</p>
+      </ConfirmDialog>
+    );
+  }
+  const title = backup
+    ? `Restore the save from ${formatDate(backup.when)}?`
+    : `Restore ${game.name}?`;
+  return (
+    <ConfirmDialog title={title} onContinue={onContinue} onCancel={onCancel}>
+      {canPick && game.backups.length > 1 && (
+        <label className="choose-backup">
+          Backup
+          <select
+            value={backup?.id}
+            onChange={(event) => {
+              const picked = game.backups.find(({ id }) => id === event.target.value);
+              if (picked) onPick(picked);
+            }}
+          >
+            {game.backups.map(({ id, when, comment }) => (
+              <option key={id} value={id}>
+                {formatDate(when)}
+                {comment && ` · ${comment}`}
+              </option>
+            ))}
+          </select>
+        </label>
+      )}
+      {hasSaves(game) ? (
+        <p>
+          This overwrites your current save of {game.name}. It is backed up first, so you can undo
+          this. Close the game before you continue.
+        </p>
+      ) : (
+        <p>{game.name} has no save on this PC right now, so nothing is overwritten.</p>
+      )}
+      {game.saveFolders.length > 0 && (
+        <ul className="rows">
+          {game.saveFolders.map((folder) => (
+            <li key={folder}>
+              <span className="grow selectable">{folder}</span>
+            </li>
+          ))}
+        </ul>
+      )}
+      {!backup && <p>Next, choose the folder with your backups.</p>}
+    </ConfirmDialog>
   );
 }
 
@@ -532,7 +774,8 @@ function describeRestore(
   if (choices.length === 1) {
     if (problems.length > 0) return { error: true, text: problems[0].text };
     if (undoing) return { text: `Undone. The save of ${first.name} is back to how it was.` };
-    return { text: first.when ? `Restored the save from ${formatDate(first.when)}.` : "Restored." };
+    const from = first.when ? ` from ${formatDate(first.when)}` : "";
+    return { text: `Restored the save of ${first.name}${from}.` };
   }
   const count = countGames(choices.length - problems.length);
   const text = undoing ? `Put back the earlier saves of ${count}.` : `Restored ${count}.`;

@@ -49,8 +49,6 @@ pub struct ApiItem {
     pub bytes: u64,
     pub failed: bool,
     pub ignored: bool,
-    /// Other games that include the same file.
-    pub duplicated_by: Vec<String>,
 }
 
 #[derive(Deserialize, Default)]
@@ -104,6 +102,11 @@ impl Ludusavi {
             busy: Mutex::new(()),
             editing_settings: Mutex::new(()),
         }
+    }
+
+    /// The same Ludusavi, but with its config file somewhere else.
+    pub fn with_data_dir(&self, data_dir: PathBuf) -> Self {
+        Self::new(self.exe.clone(), data_dir)
     }
 
     pub fn config_dir(&self) -> PathBuf {

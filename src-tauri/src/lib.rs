@@ -2,11 +2,16 @@ mod auto_backup;
 mod backups;
 mod cloud_games;
 mod custom_games;
+mod export;
+mod find_programs;
 mod library;
+mod locations;
 mod ludusavi;
 mod other_folders;
 mod posters;
+mod recycle_bin;
 mod running_games;
+mod running_programs;
 #[cfg(test)]
 mod safety_tests;
 mod save_folders;
@@ -17,10 +22,12 @@ mod tray;
 use std::path::PathBuf;
 
 use backups::{BackupReport, RestoreReport};
+use custom_games::SaveLocations;
 use library::Library;
 use ludusavi::Ludusavi;
 use other_folders::FolderContents;
 use posters::Posters;
+use running_programs::RunningProgram;
 use serde::Serialize;
 use settings::Settings;
 use tauri::ipc::Channel;
@@ -96,30 +103,63 @@ fn look_in_folder(
 
 #[tauri::command(async)]
 fn add_game(
-    app: AppHandle,
     state: State<'_, AppState>,
     name: String,
-    path: String,
+    locations: Vec<String>,
 ) -> Result<(), String> {
-    let paths = app.path();
-    // `flatten` skips any folder that Windows couldn't tell us about.
-    let too_broad: Vec<PathBuf> = [
-        paths.home_dir(),
-        paths.document_dir(),
-        paths.desktop_dir(),
-        paths.download_dir(),
-        paths.local_data_dir(),
-        paths.data_dir(),
-    ]
-    .into_iter()
-    .flatten()
-    .collect();
-    state.ludusavi.add_game(&name, &path, &too_broad)
+    state.ludusavi.add_game(&name, &locations)
 }
 
 #[tauri::command(async)]
-fn remove_added_path(state: State<'_, AppState>, name: String, path: String) -> Result<(), String> {
-    state.ludusavi.remove_added_path(&name, &path)
+fn get_save_locations(state: State<'_, AppState>, name: String) -> Result<SaveLocations, String> {
+    state.ludusavi.save_locations(&name)
+}
+
+#[tauri::command(async)]
+fn set_save_locations(
+    state: State<'_, AppState>,
+    name: String,
+    locations: Vec<String>,
+) -> Result<(), String> {
+    state.ludusavi.set_save_locations(&name, &locations)
+}
+
+#[tauri::command(async)]
+fn reset_save_locations(state: State<'_, AppState>, name: String) -> Result<(), String> {
+    state.ludusavi.reset_save_locations(&name)
+}
+
+#[tauri::command(async)]
+fn set_excluded(state: State<'_, AppState>, name: String, excluded: bool) -> Result<(), String> {
+    state.ludusavi.set_excluded(&name, excluded)
+}
+
+#[tauri::command(async)]
+fn remove_backups(state: State<'_, AppState>, name: String) -> Result<(), String> {
+    state.ludusavi.remove_backups(&name)
+}
+
+/// Looks for the installed games. `get_library` then says what was found.
+#[tauri::command(async)]
+fn find_programs(state: State<'_, AppState>) -> Result<(), String> {
+    state.ludusavi.find_programs()
+}
+
+#[tauri::command(async)]
+fn get_running_programs(state: State<'_, AppState>) -> Result<Vec<RunningProgram>, String> {
+    state.ludusavi.running_programs()
+}
+
+/// Returns how many games were exported.
+#[tauri::command(async)]
+fn export_backups(
+    state: State<'_, AppState>,
+    file: PathBuf,
+    on_progress: Channel<f64>,
+) -> Result<usize, String> {
+    state.ludusavi.export_backups(&file, |done| {
+        let _ = on_progress.send(done);
+    })
 }
 
 #[tauri::command(async)]
@@ -275,8 +315,15 @@ pub fn run() {
             restore_backup,
             look_in_folder,
             add_game,
-            remove_added_path,
+            get_save_locations,
+            set_save_locations,
+            reset_save_locations,
             set_program,
+            set_excluded,
+            remove_backups,
+            find_programs,
+            get_running_programs,
+            export_backups,
             get_poster,
             set_own_poster,
             get_settings,

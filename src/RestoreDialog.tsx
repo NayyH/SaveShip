@@ -28,6 +28,8 @@ export function RestoreDialog({ contents, onlyGame, games, onRestore, onClose }:
   );
   const [warning, setWarning] = useState(false);
   const replaced = chosen.filter((backup) => backup.effect === "replaces");
+  // For one game, the warning before choosing the folder already named its save.
+  const mustWarn = !onlyGame && replaced.length > 0;
   // Those that can't be restored go to the end.
   const rows = [...usable, ...contents.backups.filter((backup) => !canRestore(backup))];
   const allChosen = chosen.length === usable.length;
@@ -42,36 +44,26 @@ export function RestoreDialog({ contents, onlyGame, games, onRestore, onClose }:
   if (warning) {
     return (
       <ConfirmDialog
-        title={
-          replaced.length > 0
-            ? `Overwrite the current saves of ${countGames(replaced.length)}?`
-            : `Restore ${countGames(chosen.length)}?`
-        }
+        title={`Overwrite the current saves of ${countGames(replaced.length)}?`}
         onCancel={() => setWarning(false)}
         onContinue={() => onRestore(chosen)}
       >
-        {replaced.length === 0 ? (
-          <p>This doesn't overwrite any current save.</p>
-        ) : (
-          <>
-            <p>
-              The current saves in these folders will be overwritten. Each one is backed up first, so
-              you can undo this.
-            </p>
-            <ul className="rows">
-              {replaced.map((backup) => (
-                <li key={backup.game}>
-                  <span className="grow">
-                    <strong>{backup.game}</strong>
-                    {backup.folders.map((folder) => (
-                      <small key={folder}>{folder}</small>
-                    ))}
-                  </span>
-                </li>
-              ))}
-            </ul>
-          </>
-        )}
+        <p>
+          The current saves in these folders will be overwritten. Each one is backed up first, so
+          you can undo this.
+        </p>
+        <ul className="rows">
+          {replaced.map((backup) => (
+            <li key={backup.game}>
+              <span className="grow">
+                <strong>{backup.game}</strong>
+                {backup.folders.map((folder) => (
+                  <small key={folder}>{folder}</small>
+                ))}
+              </span>
+            </li>
+          ))}
+        </ul>
       </ConfirmDialog>
     );
   }
@@ -127,7 +119,7 @@ export function RestoreDialog({ contents, onlyGame, games, onRestore, onClose }:
           <button
             className="primary"
             disabled={chosen.length === 0}
-            onClick={() => (onlyGame ? onRestore(chosen) : setWarning(true))}
+            onClick={() => (mustWarn ? setWarning(true) : onRestore(chosen))}
           >
             {onlyGame
               ? "Restore this backup"

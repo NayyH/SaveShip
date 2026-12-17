@@ -1,7 +1,7 @@
-import { useState, type ReactNode } from "react";
-import type { Backup, Game } from "./api";
+import { useEffect, useState, type ReactNode } from "react";
+import { getSaveLocations, type Backup, type Game } from "./api";
 import { Dialog } from "./Dialog";
-import { hasSaves } from "./filters";
+import { hasSaves, isLeftOut } from "./filters";
 import { formatBytes, formatDate } from "./format";
 import { Poster } from "./GameCard";
 
@@ -17,8 +17,8 @@ interface Props {
   onBackUp: () => void;
   onRestore: (backup: Backup) => void;
   onRestoreFromFolder: () => void;
-  onAddFolder: () => void;
-  onRemoveFolder: (path: string) => void;
+  onEditLocations: () => void;
+  onToggleExcluded: () => void;
   onChooseProgram: () => void;
   onForgetProgram: () => void;
   onChoosePoster: () => void;
@@ -28,13 +28,27 @@ interface Props {
 
 export function GameDetails(props: Props) {
   const { game, poster, busy, notice } = props;
-  const [confirming, setConfirming] = useState<string | null>(null);
   // Rust names your own images "own-…", so the address tells them apart.
   const isOwnPoster = poster !== undefined && /own-[^\\/%]*$/.test(poster);
-  // Folders you added are listed separately, because those can be removed.
-  const foundFolders = game.saveFolders.filter(
-    (folder) => !game.addedPaths.some((added) => isInside(folder, added)),
-  );
+  const program = game.program ?? game.foundProgram;
+  /** Places where SaveShip also looks, but that have no saves in them. */
+  const [emptyLocations, setEmptyLocations] = useState<string[]>([]);
+
+  // `game` is a new object each time the library is updated, so this stays up to date.
+  useEffect(() => {
+    let current = true;
+    getSaveLocations(game.name).then(
+      ({ locations }) => {
+        const empty = locations.filter((location) => !location.found);
+        if (current) setEmptyLocations(empty.map((location) => location.text));
+      },
+      // They are only extra information here.
+      (reason) => console.error("Reading the save locations failed:", reason),
+    );
+    return () => {
+      current = false;
+    };
+  }, [game]);
 
   return (
     <Dialog className="details" label={game.name} onClose={props.onClose}>
@@ -57,11 +71,6 @@ export function GameDetails(props: Props) {
           <p className="muted">
             {hasSaves(game) ? formatBytes(game.saveBytes) : "No saves found on this PC"}
           </p>
-          {game.skipped && (
-            <p className="muted">
-              Left out of automatic backups and the main “Back up” button, because it has cloud saves.
-            </p>
-          )}
           <div className="actions">
             <button className="primary" onClick={props.onBackUp} disabled={busy !== null}>
               Back up now
@@ -73,11 +82,6 @@ export function GameDetails(props: Props) {
             >
               Restore
             </button>
-            {!hasSaves(game) && (
-              <button onClick={props.onAddFolder} disabled={busy !== null}>
-                Add a save folder
-              </button>
-            )}
           </div>
           {busy ? (
             <p className="muted" role="status">
@@ -87,35 +91,45 @@ export function GameDetails(props: Props) {
             notice
           )}
 
-          {foundFolders.length > 0 && (
-            <>
-              <h3>{foundFolders.length === 1 ? "Save folder" : "Save folders"}</h3>
-              <ul className="rows">
-                {foundFolders.map((folder) => (
-                  <li key={folder}>
-                    <span className="grow selectable">{folder}</span>
-                  </li>
-                ))}
-              </ul>
-            </>
+          <label className="check">
+            <input
+              type="checkbox"
+              checked={game.excluded}
+              disabled={busy !== null}
+              onChange={props.onToggleExcluded}
+            />
+            Exclude this game
+          </label>
+          {isLeftOut(game) && (
+            <p className="muted">
+              {game.excluded
+                ? "SaveShip doesn't back it up by itself."
+                : "SaveShip already doesn't back it up by itself, because the platform it was installed with keeps its saves in the cloud. You can change that in Settings."}
+              {" “Back up now” still works."}
+            </p>
           )}
 
-          {game.addedPaths.length > 0 && (
-            <>
-              <h3>Folders you added</h3>
-              <ul className="rows">
-                {game.addedPaths.map((path) => (
-                  <li key={path}>
-                    <span className="grow selectable">{path}</span>
-                    <button disabled={busy !== null} onClick={() => props.onRemoveFolder(path)}>
-                      Remove
-                    </button>
-                  </li>
-                ))}
-              </ul>
-              <p className="muted">Removing a folder keeps its saves and its backups.</p>
-            </>
+          <h3>Save locations</h3>
+          {game.saveFolders.length + emptyLocations.length > 0 && (
+            <ul className="rows">
+              {game.saveFolders.map((folder) => (
+                <li key={folder}>
+                  <span className="grow selectable">{folder}</span>
+                </li>
+              ))}
+              {emptyLocations.map((location) => (
+                <li key={location} className="muted">
+                  <span className="grow selectable">{location}</span>
+                  Nothing found
+                </li>
+              ))}
+            </ul>
           )}
+          <div className="actions">
+            <button disabled={busy !== null} onClick={props.onEditLocations}>
+              Edit locations
+            </button>
+          </div>
 
           <h3>Backups</h3>
           {game.backups.length === 0 ? (
@@ -129,51 +143,41 @@ export function GameDetails(props: Props) {
                     {backup.comment && <span className="muted"> · {backup.comment}</span>}
                   </span>
                   <span className="muted">{formatBytes(backup.bytes)}</span>
-                  {confirming === backup.id ? (
-                    <div className="confirm">
-                      <p>
-                        Close the game first. Your current save is backed up before it's replaced,
-                        so you can undo this.
-                      </p>
-                      <div className="actions">
-                        <button
-                          className="primary"
-                          disabled={busy !== null}
-                          onClick={() => {
-                            setConfirming(null);
-                            props.onRestore(backup);
-                          }}
-                        >
-                          Restore this backup
-                        </button>
-                        <button onClick={() => setConfirming(null)}>Cancel</button>
-                      </div>
-                    </div>
-                  ) : (
-                    <button disabled={busy !== null} onClick={() => setConfirming(backup.id)}>
-                      Restore
-                    </button>
-                  )}
+                  <button disabled={busy !== null} onClick={() => props.onRestore(backup)}>
+                    Restore
+                  </button>
                 </li>
               ))}
             </ul>
           )}
 
           <h3>Automatic backup</h3>
-          {game.program ? (
+          {isLeftOut(game) ? (
+            <p className="muted">Off, because this game is excluded.</p>
+          ) : program ? (
             <ul className="rows">
               <li>
-                <span className="grow selectable">After {game.program} closes</span>
-                <button disabled={busy !== null} onClick={props.onForgetProgram}>
-                  Remove
-                </button>
+                <span className="grow selectable">
+                  After {program} closes
+                  <span className="muted"> · {game.program ? "Chosen by you" : "Found by SaveShip"}</span>
+                </span>
+                <div className="actions">
+                  <button disabled={busy !== null} onClick={props.onChooseProgram}>
+                    Change
+                  </button>
+                  {game.program && (
+                    <button disabled={busy !== null} onClick={props.onForgetProgram}>
+                      Remove
+                    </button>
+                  )}
+                </div>
               </li>
             </ul>
           ) : (
             <>
               <p className="muted">
-                SaveShip recognizes most games by the folder they're installed in. If this one
-                isn't backed up after you play, choose the program that stays open while you play.
+                SaveShip couldn't find this game's program, so it may not be installed. If it is,
+                choose the program here to back it up after you play.
               </p>
               <div className="actions">
                 <button disabled={busy !== null} onClick={props.onChooseProgram}>
@@ -189,10 +193,4 @@ export function GameDetails(props: Props) {
       </form>
     </Dialog>
   );
-}
-
-/** True if `path` is `folder` itself or something in it. */
-function isInside(path: string, folder: string): boolean {
-  const [inner, outer] = [path.toLowerCase(), folder.toLowerCase()];
-  return inner === outer || inner.startsWith(`${outer}\\`);
 }

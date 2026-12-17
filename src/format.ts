@@ -1,4 +1,5 @@
 import type { Game } from "./api";
+import { isLeftOut } from "./filters";
 
 export function formatBytes(bytes: number): string {
   const units = ["B", "KB", "MB", "GB", "TB"];
@@ -15,10 +16,13 @@ export function formatBytes(bytes: number): string {
 export function formatBackupStatus(game: Game, backupsKnown: boolean, detailed = false): string {
   if (!backupsKnown) return "Backup status unknown";
   const latest = game.backups[0];
-  if (!latest) return game.skipped ? "Skipped, has cloud saves" : "Not backed up yet";
+  if (isLeftOut(game)) {
+    const reason = game.excluded ? "Excluded" : "Excluded, has cloud saves";
+    return latest && detailed ? `${reason}, last backup ${formatAgo(latest.when)}` : reason;
+  }
+  if (!latest) return "Not backed up yet";
   const when = `Backed up ${formatAgo(latest.when)}`;
   if (!detailed) return when;
-  if (game.skipped) return `${when}, now skipped`;
   return game.changed ? `${when}, changed since` : when;
 }
 

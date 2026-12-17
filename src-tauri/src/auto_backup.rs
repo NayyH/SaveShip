@@ -88,10 +88,12 @@ impl Watcher {
         }
 
         let library = ludusavi.games_with_saves();
+        let found = ludusavi.found_programs();
         let matcher = GameMatcher {
             folders: &self.folders,
             library: &library,
             programs: &settings.programs,
+            found: &found,
         };
         if self.programs.is_none() {
             self.programs = Programs::new().ok();

@@ -1,93 +1,241 @@
-//! Games and save folders added by hand. They are stored in SaveShip's own copy of
-//! Ludusavi's config file, under `customGames`.
+//! Games added by hand, and games whose save locations were changed. They are stored in
+//! SaveShip's own copy of Ludusavi's config file, under `customGames`.
+//!
+//! Ludusavi combines such an entry with its own game list in one of two ways:
+//! - "extend" adds locations to the ones in the list, which can still get updates.
+//! - "override" replaces them. That is the only way to leave one out.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
+use std::fs;
 use std::path::{Path, PathBuf};
 
+use serde::de::IgnoredAny;
+use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
-use crate::ludusavi::{Ludusavi, write_safely};
+use crate::locations::{check, from_user, is_registry_key, to_user};
+use crate::ludusavi::{ApiGame, Ludusavi, write_safely};
+
+/// What the window shows about a game's save locations.
+#[derive(Serialize, Debug)]
+#[serde(rename_all = "camelCase")]
+pub struct SaveLocations {
+    pub locations: Vec<SaveLocation>,
+    /// True if Ludusavi has its own locations to go back to.
+    pub can_reset: bool,
+}
+
+#[derive(Serialize, Debug)]
+pub struct SaveLocation {
+    pub text: String,
+    /// False if there are no saves in it on this PC.
+    pub found: bool,
+}
+
+/// Where Ludusavi looks for one game's saves, in its own format.
+struct Known {
+    /// From Ludusavi's game list. Empty when they are overridden.
+    listed: Vec<String>,
+    /// From the config file.
+    custom: Vec<String>,
+    overridden: bool,
+    /// The folder names the game can be installed in.
+    install_folders: Vec<String>,
+}
+
+impl Known {
+    fn all(&self) -> Vec<String> {
+        [self.listed.as_slice(), &self.custom].concat()
+    }
+}
+
+/// A game in Ludusavi's game list, with the custom games already worked into it.
+#[derive(Deserialize, Default)]
+#[serde(default, rename_all = "camelCase")]
+struct ListedPaths {
+    files: BTreeMap<String, ListedPath>,
+    registry: BTreeMap<String, ListedPath>,
+    install_dir: BTreeMap<String, IgnoredAny>,
+}
+
+#[derive(Deserialize, Default)]
+#[serde(default)]
+struct ListedPath {
+    /// It applies if any of these is true, or if there are none.
+    when: Vec<Condition>,
+}
+
+#[derive(Deserialize)]
+struct Condition {
+    os: Option<String>,
+}
+
+impl ListedPath {
+    fn is_for_windows(&self) -> bool {
+        let is_windows = |when: &Condition| when.os.as_ref().is_none_or(|os| os == "windows");
+        self.when.is_empty() || self.when.iter().any(is_windows)
+    }
+}
 
 impl Ludusavi {
-    /// Adds a save folder (or file) to a game. `too_broad` lists folders such as
-    /// Documents, which would drag in far more than one game's saves.
-    pub fn add_game(&self, name: &str, path: &str, too_broad: &[PathBuf]) -> Result<(), String> {
+    pub fn save_locations(&self, name: &str) -> Result<SaveLocations, String> {
+        let _busy = self.one_at_a_time();
+        let known = self.known_locations(name)?;
+        let all = known.all();
+        let found = self.look_in(name, &all, &known.install_folders)?;
+        let locations = all.iter().zip(found).map(|(location, saves)| SaveLocation {
+            text: to_user(location),
+            found: saves.items().next().is_some(),
+        });
+        Ok(SaveLocations {
+            locations: locations.collect(),
+            can_reset: known.overridden || !(known.listed.is_empty() || known.custom.is_empty()),
+        })
+    }
+
+    /// Adds save locations to a game, or adds a new game.
+    pub fn add_game(&self, name: &str, locations: &[String]) -> Result<(), String> {
         let _busy = self.one_at_a_time();
         let name = name.trim();
-        let path = Path::new(path.trim());
         if name.is_empty() {
             return Err("Enter the game's name.".into());
         }
-        if !path.is_absolute() || !path.exists() {
-            return Err("That save folder doesn't exist.".into());
+        let added = tidy_up(locations);
+        if added.is_empty() {
+            return Err("Enter where its saves are.".into());
         }
-        if path.parent().is_none() || too_broad.iter().any(|broad| contains(path, broad)) {
-            return Err(
-                "That folder holds more than one game's saves. Choose the game's own folder."
-                    .into(),
-            );
-        }
-        if self
-            .backup_folder()
-            .is_ok_and(|backups| overlap(path, &backups))
-        {
-            return Err(
-                "That folder overlaps your backup folder. Choose the game's own folder.".into(),
-            );
-        }
-
-        let pattern = json!(to_pattern(path));
-        self.edit_custom_games(|games| {
-            let index = games.iter().position(|game| game["name"] == name);
-            let index = index.unwrap_or_else(|| {
-                // "extend" adds to whatever Ludusavi already knows about the game.
-                games.push(json!({ "name": name, "integration": "extend", "files": [] }));
-                games.len() - 1
-            });
-            if let Some(files) = games[index]["files"].as_array_mut()
-                && !files.contains(&pattern)
-            {
-                files.push(pattern);
-            }
-        })?;
-        self.rescan_game(name)
+        let known = self.known_locations(name)?;
+        let all = [known.all(), added].concat();
+        self.change_locations(name, &known, all)
     }
 
-    /// Stops including a folder that was added by hand. Saves and backups stay put.
-    pub fn remove_added_path(&self, name: &str, path: &str) -> Result<(), String> {
+    /// Replaces the whole list of save locations. Saves and backups stay where they are.
+    pub fn set_save_locations(&self, name: &str, locations: &[String]) -> Result<(), String> {
         let _busy = self.one_at_a_time();
-        let pattern = json!(to_pattern(Path::new(path)));
-        self.edit_custom_games(|games| {
-            for game in games.iter_mut().filter(|game| game["name"] == name) {
-                if let Some(files) = game["files"].as_array_mut() {
-                    files.retain(|file| *file != pattern);
-                }
-            }
-            games.retain(|game| {
-                let files = game["files"].as_array();
-                files.is_some_and(|files| !files.is_empty())
-            });
-        })?;
-        // Ludusavi reports an error for a game it no longer knows. That is expected here.
-        let _ = self.rescan_game(name);
-        Ok(())
+        let known = self.known_locations(name)?;
+        self.change_locations(name, &known, tidy_up(locations))
     }
 
-    /// Game names and the folders that were added to them.
-    pub fn added_games(&self) -> Result<BTreeMap<String, Vec<String>>, String> {
-        let config = self.read_config()?;
-        let mut added = BTreeMap::new();
-        for game in config["customGames"].as_array().into_iter().flatten() {
-            if let (Some(name), Some(files)) = (game["name"].as_str(), game["files"].as_array()) {
-                let paths: Vec<String> = files
-                    .iter()
-                    .filter_map(Value::as_str)
-                    .map(from_pattern)
-                    .collect();
-                added.insert(name.to_string(), paths);
+    /// Goes back to the locations in Ludusavi's game list.
+    pub fn reset_save_locations(&self, name: &str) -> Result<(), String> {
+        let _busy = self.one_at_a_time();
+        self.save_custom_game(name, None)
+    }
+
+    fn change_locations(&self, name: &str, known: &Known, all: Vec<String>) -> Result<(), String> {
+        // Trust what was there before, even if it doesn't exist right now.
+        let before = known.all();
+        let is_new = |location: &&String| !before.contains(location);
+        let new: Vec<String> = all.iter().filter(is_new).cloned().collect();
+        new.iter().try_for_each(|location| check(location))?;
+        if let Ok(backups) = self.backup_folder() {
+            let in_backups = |path: &String| contains(&backups, Path::new(path));
+            let around_backups = |location: &String| overlaps(location, &backups);
+            let found = self.look_in(name, &new, &known.install_folders)?;
+            if new.iter().any(around_backups)
+                || found.iter().any(|saves| saves.files.keys().any(in_backups))
+            {
+                return Err(
+                    "A location overlaps your backup folder. Choose the game's own folder.".into(),
+                );
             }
         }
-        Ok(added)
+
+        let keeps_listed = known.listed.iter().all(|location| all.contains(location));
+        if known.overridden || !keeps_listed {
+            if all.is_empty() {
+                return Err(
+                    "Keep at least one location. To stop backing up this game, exclude it.".into(),
+                );
+            }
+            // Overriding also replaces the folders it can be installed in, so pass them on.
+            let game = custom_game(name, "override", &all, &known.install_folders);
+            return self.save_custom_game(name, Some(game));
+        }
+        let mut added = all;
+        added.retain(|location| !known.listed.contains(location));
+        let game = custom_game(name, "extend", &added, &[]);
+        self.save_custom_game(name, (!added.is_empty()).then_some(game))
+    }
+
+    /// Replaces the game's entry in the config file, or removes it.
+    fn save_custom_game(&self, name: &str, entry: Option<Value>) -> Result<(), String> {
+        let removed = entry.is_none();
+        let mut config = self.read_config()?;
+        let games = config["customGames"]
+            .as_array_mut()
+            .ok_or("Could not read the list of added games.")?;
+        games.retain(|game| game["name"] != name);
+        games.extend(entry);
+        self.write_config(&config)?;
+        match self.rescan_game(name) {
+            // Ludusavi reports an error for a game it no longer knows. That is expected here.
+            Err(_) if removed => Ok(()),
+            result => result,
+        }
+    }
+
+    /// Games that were added or changed by hand, and their locations in the config file.
+    pub fn custom_games(&self) -> Result<BTreeMap<String, Vec<String>>, String> {
+        let config = self.read_config()?;
+        let games = config["customGames"].as_array().into_iter().flatten();
+        Ok(games
+            .filter_map(|game| Some((game["name"].as_str()?.to_string(), custom_locations(game))))
+            .collect())
+    }
+
+    fn known_locations(&self, name: &str) -> Result<Known, String> {
+        let config = self.read_config()?;
+        let mut games = config["customGames"].as_array().into_iter().flatten();
+        let entry = games.find(|game| game["name"] == name);
+        let custom = entry.map(custom_locations).unwrap_or_default();
+        let overridden = entry.is_some_and(|game| game["integration"] == "override");
+
+        let json = self.run_json(&["--no-manifest-update", "manifest", "show", "--api"])?;
+        let mut list: BTreeMap<String, ListedPaths> = serde_json::from_str(&json)
+            .map_err(|e| format!("Could not read Ludusavi's game list: {e}"))?;
+        let game = list.remove(name).unwrap_or_default();
+        let listed = game.files.into_iter().chain(game.registry);
+        Ok(Known {
+            listed: listed
+                .filter(|(path, about)| about.is_for_windows() && !custom.contains(path))
+                .map(|(path, _)| path)
+                .collect(),
+            custom,
+            overridden,
+            install_folders: game.install_dir.into_keys().collect(),
+        })
+    }
+
+    /// What Ludusavi finds in each location. It only reports on whole games, so this asks
+    /// it about one made-up game per location, in a config file of their own.
+    fn look_in(
+        &self,
+        name: &str,
+        locations: &[String],
+        install_folders: &[String],
+    ) -> Result<Vec<ApiGame>, String> {
+        if locations.is_empty() {
+            return Ok(Vec::new());
+        }
+        let mut folders = install_folders.to_vec();
+        folders.push(name.to_string());
+        let label = |index: usize| format!("SaveShip location {index}");
+        let games = locations.iter().enumerate().map(|(index, location)| {
+            let location = std::slice::from_ref(location);
+            custom_game(&label(index), "override", location, &folders)
+        });
+
+        let mut config = self.read_config()?;
+        config["customGames"] = games.collect();
+        config["manifest"] = json!({ "enable": false });
+        let checker = self.with_data_dir(self.data_dir.join("check"));
+        fs::create_dir_all(checker.config_dir()).map_err(|e| e.to_string())?;
+        checker.write_config(&config)?;
+        let mut output =
+            checker.run_api(&["--no-manifest-update", "backup", "--preview", "--api"])?;
+        let found = (0..locations.len()).map(|index| output.games.remove(&label(index)));
+        Ok(found.map(Option::unwrap_or_default).collect())
     }
 
     fn read_config(&self) -> Result<Value, String> {
@@ -95,39 +243,50 @@ impl Ludusavi {
         serde_json::from_str(&json).map_err(|e| format!("Could not read the configuration: {e}"))
     }
 
-    /// Reads the config, lets `edit` change the custom games, and writes it back.
-    fn edit_custom_games(&self, edit: impl FnOnce(&mut Vec<Value>)) -> Result<(), String> {
-        let mut config = self.read_config()?;
-        let games = config["customGames"]
-            .as_array_mut()
-            .ok_or("Could not read the list of added games.")?;
-        edit(games);
+    fn write_config(&self, config: &Value) -> Result<(), String> {
         // The file is named .yaml, but every JSON document is also valid YAML.
-        let text = serde_json::to_string_pretty(&config).map_err(|e| e.to_string())?;
+        let text = serde_json::to_string_pretty(config).map_err(|e| e.to_string())?;
         write_safely(&self.config_dir().join("config.yaml"), &text)
     }
 }
 
-/// Ludusavi treats `[` and `]` as wildcards, so real brackets have to be escaped.
-/// Without this, a folder like `[Demo] Saves` would silently match nothing.
-fn to_pattern(path: &Path) -> String {
-    let mut pattern = String::new();
-    for char in path.to_string_lossy().replace('\\', "/").chars() {
-        match char {
-            '[' => pattern.push_str("[[]"),
-            ']' => pattern.push_str("[]]"),
-            other => pattern.push(other),
-        }
-    }
-    pattern.trim_end_matches('/').to_string()
+/// An entry for the config file.
+fn custom_game(
+    name: &str,
+    integration: &str,
+    locations: &[String],
+    install_folders: &[String],
+) -> Value {
+    let (registry, files): (Vec<&String>, Vec<&String>) = locations
+        .iter()
+        .partition(|location| is_registry_key(location));
+    json!({
+        "name": name,
+        "integration": integration,
+        "files": files,
+        "registry": registry,
+        "installDir": install_folders,
+    })
 }
 
-fn from_pattern(pattern: &str) -> String {
-    pattern
-        .replace("[[]", "\u{1}")
-        .replace("[]]", "]")
-        .replace('\u{1}', "[")
-        .replace('/', "\\")
+fn custom_locations(game: &Value) -> Vec<String> {
+    let list = |field: &str| game[field].as_array().into_iter().flatten();
+    let all = list("files").chain(list("registry"));
+    all.filter_map(Value::as_str).map(String::from).collect()
+}
+
+/// Puts what the user entered in Ludusavi's format, without blanks and repeats.
+fn tidy_up(locations: &[String]) -> Vec<String> {
+    let mut seen = BTreeSet::from([String::new()]);
+    let mut tidy: Vec<String> = locations.iter().map(|text| from_user(text)).collect();
+    // `insert` returns false for something that is already in the set.
+    tidy.retain(|location| seen.insert(location.to_lowercase()));
+    tidy
+}
+
+/// True if a save location and a folder have files in common.
+pub fn overlaps(location: &str, folder: &Path) -> bool {
+    crate::locations::outer_folder(location).is_some_and(|outer| overlap(&outer, folder))
 }
 
 /// Windows ignores upper and lower case in paths, so compare them in lower case.

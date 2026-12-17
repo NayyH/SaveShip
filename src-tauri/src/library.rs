@@ -41,16 +41,18 @@ pub struct Game {
     pub save_folders: Vec<String>,
     /// The saves are different from the newest backup.
     pub changed: bool,
-    /// Another game in the library includes some of the same files.
-    pub shares_files: bool,
-    /// Only backed up when asked for by name. See `cloud_games.rs`.
+
+    /// Only backed up when asked for by name, because of its cloud saves. See
+    /// `cloud_games.rs`.
     pub skipped: bool,
+    /// The same, because the user doesn't want to back it up.
+    pub excluded: bool,
     /// Newest first.
     pub backups: Vec<Backup>,
-    /// Save locations added by hand.
-    pub added_paths: Vec<String>,
     /// The program chosen by hand, used to notice when the game closes.
     pub program: Option<PathBuf>,
+    /// The program SaveShip found by itself.
+    pub found_program: Option<PathBuf>,
 }
 
 // ---------- Files SaveShip keeps in its data folder ----------
@@ -72,7 +74,6 @@ struct LastScan {
 struct ScanDetails {
     save_folders: Vec<String>,
     changed: bool,
-    shares_files: bool,
 }
 
 impl LastScan {
@@ -87,7 +88,6 @@ impl LastScan {
         let details = ScanDetails {
             save_folders: save_folders(game),
             changed: game.change == Change::Different,
-            shares_files: game.items().any(|(_, item)| !item.duplicated_by.is_empty()),
         };
         self.details.insert(name.to_string(), details);
     }
@@ -163,12 +163,7 @@ impl Ludusavi {
             return Ok(()); // The first full scan will pick the game up.
         };
         let output = self.preview_backup("--no-manifest-update", Some(name))?;
-        let shared = last.details.get(name).is_some_and(|old| old.shares_files);
         last.set(name, output.games.get(name));
-        // Looking at one game can't find files shared with others, so keep what we knew.
-        if let Some(details) = last.details.get_mut(name) {
-            details.shares_files = shared;
-        }
         self.save_last_scan(&last)
     }
 
@@ -183,7 +178,7 @@ impl Ludusavi {
                 details.changed = false;
             }
         }
-        // Only affects the filters, and the next scan corrects it anyway.
+        // Only affects how the game is shown, and the next scan corrects it anyway.
         let _ = self.save_last_scan(&last);
     }
 
@@ -209,7 +204,6 @@ impl Ludusavi {
                 let game = games.entry(name).or_default();
                 game.save_folders = details.save_folders;
                 game.changed = details.changed;
-                game.shares_files = details.shares_files;
             }
         }
         if library.backup_folder.is_some() {
@@ -222,18 +216,21 @@ impl Ludusavi {
                 Err(problem) => library.backup_problem = Some(problem),
             }
         }
-        for (name, paths) in self.added_games()? {
-            games.entry(name).or_default().added_paths = paths;
+        for name in self.custom_games()?.into_keys() {
+            games.entry(name).or_default();
         }
 
         let steam_ids = self
             .read_game_list("steam-ids.json", pick_steam_ids)
             .unwrap_or_default();
         let skipped = self.skipped_cloud_games();
+        let mut found = self.found_programs();
         for (name, mut game) in games {
             game.skipped = skipped.contains(&name);
+            game.excluded = settings.excluded_games.contains(&name);
             game.steam_id = steam_ids.get(&name).copied();
             game.program = settings.programs.remove(&name);
+            game.found_program = found.remove(&name).map(|found| found.program);
             game.name = name;
             library.games.push(game);
         }
@@ -251,6 +248,13 @@ impl Ludusavi {
     pub fn game_folders(&self) -> Result<GameFolders, String> {
         let _busy = self.one_at_a_time();
         self.read_game_list("game-folders.json", pick_folders)
+    }
+
+    /// The same, but as they were last time. This never has to wait for a scan to finish.
+    pub fn last_game_folders(&self) -> GameFolders {
+        self.load_data::<FromGameList<GameFolders>>("game-folders.json")
+            .map(|saved| saved.data)
+            .unwrap_or_default()
     }
 
     fn last_scan(&self) -> Option<LastScan> {

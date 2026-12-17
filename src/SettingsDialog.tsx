@@ -21,6 +21,9 @@ const PLATFORMS: [Platform, string][] = [
 interface Props {
   /** Asks for a folder and saves it. */
   onChooseFolder: () => Promise<void>;
+  /** False while a backup or a restore is running. */
+  canExport: boolean;
+  onExport: () => void;
   onKeyChanged: () => void;
   /** Called after a change that the library shows too. */
   onCloudChanged: () => void;
@@ -30,7 +33,8 @@ interface Props {
 
 /** Every change is saved right away, except the API key, which is checked first. */
 export function SettingsDialog(props: Props) {
-  const { onChooseFolder, onKeyChanged, onCloudChanged, onShowAbout, onClose } = props;
+  const { onChooseFolder, canExport, onExport } = props;
+  const { onKeyChanged, onCloudChanged, onShowAbout, onClose } = props;
   const [settings, setSettings] = useState<Settings | null>(null);
   const [key, setKey] = useState("");
   const [keyStatus, setKeyStatus] = useState<string | null>(null);
@@ -107,6 +111,12 @@ export function SettingsDialog(props: Props) {
         </span>
         <button disabled={saving} onClick={() => void apply(onChooseFolder)}>
           {settings.backupFolder ? "Change" : "Choose folder"}
+        </button>
+      </div>
+      <div className="setting">
+        <span className="grow">Export backups to a zip file</span>
+        <button disabled={saving || !canExport || !settings.backupFolder} onClick={onExport}>
+          Export
         </button>
       </div>
       <label className="setting">

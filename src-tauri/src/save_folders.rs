@@ -69,7 +69,7 @@ fn merge_side_by_side(mut folders: BTreeSet<String>) -> BTreeSet<String> {
 }
 
 /// True for folders that belong to Windows or to many programs, such as Documents.
-fn is_shared(folder: &str) -> bool {
+pub fn is_shared(folder: &str) -> bool {
     let lower = folder.to_lowercase();
     let parts: Vec<&str> = lower.split('/').collect();
     // Each line is the shape of a path. `_` stands for any one name, `..` for any number.

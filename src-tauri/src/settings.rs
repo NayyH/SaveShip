@@ -1,6 +1,6 @@
 //! The user's settings, and reading and writing SaveShip's own small data files.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
@@ -9,7 +9,7 @@ use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 
 use crate::cloud_games::Platforms;
-use crate::custom_games::overlap;
+use crate::custom_games::{overlap, overlaps};
 use crate::ludusavi::{Ludusavi, write_safely};
 
 const FILE: &str = "settings.json";
@@ -32,6 +32,8 @@ pub struct Settings {
     pub steamgriddb_key: String,
     /// Programs chosen by hand, for games SaveShip doesn't recognize by itself.
     pub programs: BTreeMap<String, PathBuf>,
+    /// Games the user doesn't want to back up.
+    pub excluded_games: BTreeSet<String>,
 }
 
 impl Default for Settings {
@@ -46,6 +48,7 @@ impl Default for Settings {
             cloud_platforms: Platforms::default(),
             steamgriddb_key: String::new(),
             programs: BTreeMap::new(),
+            excluded_games: BTreeSet::new(),
         }
     }
 }
@@ -70,13 +73,14 @@ impl Ludusavi {
         self.save_data(FILE, &settings)
     }
 
-    /// Saves what the settings screen shows. The backup folder and the programs have
-    /// their own checks, so they are not changed here.
+    /// Saves what the settings screen shows. The backup folder, the programs and the
+    /// excluded games are changed elsewhere, so they stay as they are here.
     pub fn save_preferences(&self, new: Settings) -> Result<(), String> {
         self.edit_settings(|settings| {
             *settings = Settings {
                 backup_folder: settings.backup_folder.take(),
                 programs: std::mem::take(&mut settings.programs),
+                excluded_games: std::mem::take(&mut settings.excluded_games),
                 // Ludusavi accepts up to 255.
                 keep_backups: new.keep_backups.clamp(2, 255),
                 steamgriddb_key: new.steamgriddb_key.trim().to_string(),
@@ -120,15 +124,18 @@ impl Ludusavi {
         if !folder.is_absolute() || !folder.is_dir() {
             return Err("That folder doesn't exist.".into());
         }
+        // A typed folder can have ".." in it. Work that out first, or the checks below
+        // could be fooled.
+        let folder = std::path::absolute(folder).map_err(|e| e.to_string())?;
         // Uninstalling SaveShip can delete its data folder, and the backups with it.
         if overlap(&folder, &self.data_dir) {
             return Err("SaveShip keeps its own files there. Choose a separate folder.".into());
         }
-        let added = self.added_games()?;
-        if added
+        let custom = self.custom_games()?;
+        if custom
             .values()
             .flatten()
-            .any(|path| overlap(Path::new(path), &folder))
+            .any(|location| overlaps(location, &folder))
         {
             return Err("That folder is part of a game's saves. Choose a separate one.".into());
         }
@@ -147,6 +154,17 @@ impl Ludusavi {
                 Some(path) => settings.programs.insert(game.to_string(), path),
                 None => settings.programs.remove(game),
             };
+        })
+    }
+
+    /// Turns backing up a game off or on. See `remove_backups` for its existing backups.
+    pub fn set_excluded(&self, game: &str, excluded: bool) -> Result<(), String> {
+        self.edit_settings(|settings| {
+            if excluded {
+                settings.excluded_games.insert(game.to_string());
+            } else {
+                settings.excluded_games.remove(game);
+            }
         })
     }
 
