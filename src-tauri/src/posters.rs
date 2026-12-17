@@ -6,6 +6,7 @@
 use std::collections::BTreeMap;
 use std::fs;
 use std::path::{Path, PathBuf};
+use std::thread;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use reqwest::{StatusCode, Url};
@@ -53,6 +54,8 @@ struct SteamItemList {
 #[derive(Deserialize, Default)]
 #[serde(default)]
 struct SteamItem {
+    /// Empty if Steam doesn't know the game.
+    name: String,
     /// `library_capsule` is the poster. The other values aren't all text.
     assets: BTreeMap<String, serde_json::Value>,
 }
@@ -323,6 +326,42 @@ fn steam_id_in(name: &str, answer: &str) -> Result<Option<u64>, String> {
     Ok(best_match(name, games.map(|item| item.game).collect()))
 }
 
+/// The name of a game on Steam's store, or `None` if Steam doesn't know the App ID.
+/// This waits for the answer, so it runs the request on a thread of its own.
+pub fn steam_name(id: u32) -> Result<Option<String>, String> {
+    let asking = thread::spawn(move || tauri::async_runtime::block_on(ask_steam_name(id)));
+    asking
+        .join()
+        .map_err(|_| "Asking Steam failed.".to_string())?
+}
+
+async fn ask_steam_name(id: u32) -> Result<Option<String>, String> {
+    let question = serde_json::json!({
+        "ids": [{ "appid": id }],
+        "context": { "language": "english", "country_code": "US" },
+        "data_request": {}
+    });
+    let url = Url::parse_with_params(STEAM_ITEMS, [("input_json", question.to_string())])
+        .map_err(|e| e.to_string())?;
+    let client = reqwest::Client::builder()
+        .timeout(Duration::from_secs(10))
+        .build()
+        .map_err(|e| e.to_string())?;
+    let response = client.get(url).send().await;
+    let response = response.and_then(|response| response.error_for_status());
+    let answer = response.map_err(|e| format!("Steam didn't answer: {e}"))?;
+    let text = answer.text().await.map_err(|e| e.to_string())?;
+    steam_name_in(&text)
+}
+
+fn steam_name_in(answer: &str) -> Result<Option<String>, String> {
+    let items: SteamItems =
+        serde_json::from_str(answer).map_err(|e| format!("Steam's answer can't be read: {e}"))?;
+    let item = items.response.store_items.into_iter().next();
+    let name = item.unwrap_or_default().name.trim().to_string();
+    Ok(Some(name).filter(|name| !name.is_empty()))
+}
+
 fn steam_poster_url(answer: &str) -> Result<Option<String>, String> {
     let items: SteamItems = serde_json::from_str(answer)
         .map_err(|e| format!("Steam's poster answer can't be read: {e}"))?;
@@ -445,6 +484,22 @@ mod tests {
         let url = format!("{STEAM_IMAGES}steam/apps/5/abc/library_capsule.jpg?t=7");
         assert_eq!(steam_poster_url(items), Ok(Some(url)));
         assert_eq!(steam_poster_url(r#"{"response": {}}"#), Ok(None));
+
+        let known = r#"{"response":{"store_items":[{"id":3669870,"success":1,
+            "name":"CONTROL Resonant","appid":3669870}]}}"#;
+        assert_eq!(steam_name_in(known), Ok(Some("CONTROL Resonant".into())));
+        let unknown = r#"{"response":{"store_items":[{"id":999999990,"success":15,
+            "visible":false,"name":"","appid":0}]}}"#;
+        assert_eq!(steam_name_in(unknown), Ok(None));
+        assert!(steam_name_in("<html>").is_err());
+    }
+
+    /// Uses the internet, so it only runs with `cargo test -- --ignored`.
+    #[test]
+    #[ignore]
+    fn asks_steam_for_names() {
+        assert_eq!(steam_name(3669870), Ok(Some("CONTROL Resonant".into())));
+        assert_eq!(steam_name(999999990), Ok(None));
     }
 
     /// Uses the internet, so it only runs with `cargo test -- --ignored`.

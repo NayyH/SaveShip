@@ -5,19 +5,24 @@ use std::cell::RefCell;
 use std::collections::BTreeMap;
 use std::fs;
 use std::os::windows::fs::OpenOptionsExt;
+use std::os::windows::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::time::SystemTime;
 
 use crate::cloud_games::Platforms;
+use crate::find_programs::{FoundProgram, FoundPrograms};
 use crate::library::Game;
 use crate::ludusavi::Ludusavi;
 use crate::other_folders::{Effect, FoundBackup};
 use crate::running_games::{GameMatcher, Programs};
 use crate::settings::Settings;
+use crate::unlisted_saves::{EmulatorFolder, OtherPlaces};
 
 const GAME: &str = "Test Quest";
 /// In the fake game list, with Steam Cloud support.
 const CLOUD_GAME: &str = "Cloud Quest";
+/// In the same list. It saves in the folder it is installed in.
+const INSTALLED_GAME: &str = "Installed Quest";
 
 struct FakePc {
     folder: PathBuf,
@@ -47,9 +52,7 @@ impl FakePc {
         };
         pc.write("slot1.sav", "version 1");
         pc.ludusavi.scan().unwrap();
-        pc.ludusavi
-            .add_game(GAME, &pc.saves.to_string_lossy(), &[])
-            .unwrap();
+        pc.add(GAME, &pc.saves).unwrap();
         pc.ludusavi
             .set_backup_folder(pc.folder.join("backups"))
             .unwrap();
@@ -64,7 +67,15 @@ impl FakePc {
         let saves = pc.folder.join("cloud saves");
         let saves = saves.to_string_lossy().replace('\\', "/");
         let list = format!(
-            r#"{{"{CLOUD_GAME}": {{"files": {{"{saves}": {{}}}}, "cloud": {{"steam": true}}}}}}"#
+            r#"{{
+                "{CLOUD_GAME}": {{
+                    "files": {{"{saves}": {{}}}},
+                    "cloud": {{"steam": true}},
+                    "steam": {{"id": 77}}
+                }},
+                "Cloud Quest Collection": {{"steam": {{"id": 77}}}},
+                "{INSTALLED_GAME}": {{"files": {{"<base>/saves": {{}}}}}}
+            }}"#
         );
         fs::write(config.join("manifest.yaml"), list).unwrap();
         // The address leads nowhere, so the fake list is never replaced by the real one.
@@ -73,7 +84,25 @@ impl FakePc {
         yaml["manifest"] = serde_json::json!({"enable": true, "url": "http://127.0.0.1:9/"});
         fs::write(config.join("config.yaml"), yaml.to_string()).unwrap();
         pc.ludusavi.scan().unwrap();
+        pc.install_cloud_game(STEAM);
         pc
+    }
+
+    /// As if SaveShip found the cloud game, installed with this platform.
+    fn install_cloud_game(&self, launcher: Platforms) {
+        let folder = self.folder.join("Cloud Quest install");
+        let program = folder.join("quest.exe");
+        fs::create_dir_all(&folder).unwrap();
+        fs::write(&program, "").unwrap();
+        let found = FoundProgram {
+            folder,
+            program,
+            launcher,
+        };
+        let found = FoundPrograms::from([(CLOUD_GAME.to_string(), found)]);
+        self.ludusavi
+            .save_data("found-programs.json", &found)
+            .unwrap();
     }
 
     fn write_cloud_save(&self, text: &str) {
@@ -93,6 +122,24 @@ impl FakePc {
             ..Settings::default()
         };
         self.ludusavi.save_preferences(settings).unwrap();
+    }
+
+    /// Adds a save folder to a game.
+    fn add(&self, game: &str, folder: &Path) -> Result<(), String> {
+        let folder = folder.to_string_lossy().into_owned();
+        self.ludusavi.add_game(game, &[folder])
+    }
+
+    /// Takes away all save locations of the test game, so Ludusavi doesn't know it anymore.
+    fn forget_game(&self) {
+        self.ludusavi.set_save_locations(GAME, &[]).unwrap();
+    }
+
+    /// The save locations of a game, and whether there are saves in them.
+    fn locations(&self, game: &str) -> Vec<(String, bool)> {
+        let known = self.ludusavi.save_locations(game).unwrap();
+        let locations = known.locations.into_iter();
+        locations.map(|it| (it.text, it.found)).collect()
     }
 
     /// The game as the window gets it.
@@ -142,7 +189,8 @@ fn scanning_backs_up_nothing() {
     assert_eq!(game.name, GAME);
     assert_eq!(game.save_bytes, 9);
     assert_eq!(game.save_folders, [pc.saves.to_string_lossy()]);
-    assert_eq!(game.added_paths, [pc.saves.to_string_lossy()]);
+    let saves = pc.saves.to_string_lossy().into_owned();
+    assert_eq!(pc.locations(GAME), [(saves, true)]);
     assert!(game.backups.is_empty());
     assert_eq!(pc.read("slot1.sav"), "version 1");
 }
@@ -225,12 +273,10 @@ fn refuses_to_replace_a_save_it_can_no_longer_back_up() {
     let pc = FakePc::new("uncovered");
     let old = pc.back_up();
     pc.write("slot1.sav", "version 2");
-    pc.ludusavi
-        .remove_added_path(GAME, &pc.saves.to_string_lossy())
-        .unwrap();
+    pc.forget_game();
 
     let error = pc.ludusavi.restore(GAME, &old).unwrap_err();
-    assert!(error.contains("add its save folder again"), "{error}");
+    assert!(error.contains("Check its save locations"), "{error}");
     assert_eq!(pc.read("slot1.sav"), "version 2");
 }
 
@@ -251,9 +297,7 @@ fn restores_saves_that_were_deleted() {
 fn restores_a_game_ludusavi_no_longer_knows() {
     let pc = FakePc::new("new-pc");
     let old = pc.back_up();
-    pc.ludusavi
-        .remove_added_path(GAME, &pc.saves.to_string_lossy())
-        .unwrap();
+    pc.forget_game();
     fs::remove_dir_all(&pc.saves).unwrap();
 
     assert!(pc.ludusavi.restore(GAME, &old).unwrap().complete);
@@ -268,11 +312,11 @@ fn refuses_when_the_safety_backup_is_only_partial() {
     let other = pc.folder.join("other saves");
     fs::create_dir_all(&other).unwrap();
     fs::write(other.join("world.sav"), "world 1").unwrap();
-    let other_path = other.to_string_lossy();
-    pc.ludusavi.add_game(GAME, &other_path, &[]).unwrap();
+    pc.add(GAME, &other).unwrap();
     let old = pc.back_up();
 
-    pc.ludusavi.remove_added_path(GAME, &other_path).unwrap();
+    let only_one = [pc.saves.to_string_lossy().into_owned()];
+    pc.ludusavi.set_save_locations(GAME, &only_one).unwrap();
     pc.write("slot1.sav", "version 2");
     fs::write(other.join("world.sav"), "world 2").unwrap();
 
@@ -315,18 +359,25 @@ fn a_missing_backup_folder_is_an_error() {
 #[test]
 fn rejects_folders_that_are_too_broad() {
     let pc = FakePc::new("broad");
-    let too_broad = [pc.folder.join("Documents")];
-    let add = |path: &Path| {
-        let path = path.to_string_lossy();
-        pc.ludusavi.add_game("X", &path, &too_broad)
-    };
-    assert!(add(Path::new("C:\\")).is_err());
-    assert!(add(&pc.folder).is_err(), "contains Documents");
-    assert!(add(&pc.folder.join("backups")).is_err());
-    assert!(add(&pc.folder.join("nope")).is_err());
+    let add = |path: &Path| pc.add("X", path).unwrap_err();
+    assert!(add(Path::new("C:\\")).contains("more than one"));
+    assert!(add(&std::env::home_dir().unwrap()).contains("more than one"));
+    assert!(add(&pc.folder).contains("overlaps your backup folder"));
+    assert!(add(&pc.folder.join("backups")).contains("overlaps"));
+    assert!(add(&pc.folder.join("nope")).contains("doesn't exist"));
+    assert!(pc.add(" ", &pc.saves).is_err());
+    assert!(pc.ludusavi.add_game("X", &[" ".into()]).is_err());
+    // Only looking at what is really there shows that this leads to the backups.
+    pc.back_up();
+    let sneaky = format!("{}/back*", pc.folder.to_string_lossy());
+    let error = pc.ludusavi.add_game("X", &[sneaky]).unwrap_err();
+    assert!(error.contains("overlaps your backup folder"), "{error}");
+    assert_eq!(pc.ludusavi.custom_games().unwrap().len(), 1);
     assert!(pc.ludusavi.set_backup_folder(pc.saves.clone()).is_err());
     let own_files = pc.folder.join("data");
     assert!(pc.ludusavi.set_backup_folder(own_files).is_err());
+    let detour = pc.folder.join("backups").join("..").join("data");
+    assert!(pc.ludusavi.set_backup_folder(detour).is_err());
 }
 
 /// Uses a real process, to check what Windows reports about it.
@@ -348,6 +399,7 @@ fn notices_a_running_game_and_backs_it_up_after_it_closes() {
             folders: &pc.ludusavi.game_folders().unwrap(),
             library: &pc.ludusavi.games_with_saves(),
             programs: &pc.ludusavi.settings().unwrap().programs,
+            found: &pc.ludusavi.found_programs(),
         };
         matcher.games(&programs.running()).contains(GAME)
     };
@@ -477,16 +529,40 @@ fn only_leaves_out_the_chosen_cloud_games() {
     // Steam knows nothing about a folder added by hand, so then it is backed up again.
     let extra = pc.folder.join("extra");
     fs::create_dir_all(&extra).unwrap();
-    let extra = extra.to_string_lossy();
-    pc.ludusavi.add_game(CLOUD_GAME, &extra, &[]).unwrap();
+    pc.add(CLOUD_GAME, &extra).unwrap();
+    assert!(!pc.game(CLOUD_GAME).skipped);
+}
+
+#[test]
+fn only_leaves_out_copies_from_a_platform_that_syncs_them() {
+    let pc = FakePc::with_cloud_game("cloud-copy");
+    pc.skip_cloud_games(STEAM);
+    assert!(pc.game(CLOUD_GAME).skipped);
+
+    // The user chose a program that is somewhere else.
+    let other = pc.folder.join("other.exe");
+    fs::write(&other, "").unwrap();
+    pc.ludusavi.set_program(CLOUD_GAME, Some(other)).unwrap();
+    assert!(!pc.game(CLOUD_GAME).skipped);
+    pc.ludusavi.set_program(CLOUD_GAME, None).unwrap();
+    assert!(pc.game(CLOUD_GAME).skipped);
+
+    // Not from Steam, so nothing syncs this copy.
+    pc.install_cloud_game(Platforms::default());
+    assert!(!pc.game(CLOUD_GAME).skipped);
+    let report = pc.ludusavi.back_up(None).unwrap();
+    assert_eq!(report.backed_up, [CLOUD_GAME, GAME]);
+
+    // Not installed, or not found.
+    pc.install_cloud_game(STEAM);
+    fs::remove_dir_all(pc.folder.join("Cloud Quest install")).unwrap();
     assert!(!pc.game(CLOUD_GAME).skipped);
 }
 
 #[test]
 fn backs_up_nothing_when_every_game_is_left_out() {
     let pc = FakePc::with_cloud_game("cloud-all");
-    let path = pc.saves.to_string_lossy();
-    pc.ludusavi.remove_added_path(GAME, &path).unwrap();
+    pc.forget_game();
     pc.skip_cloud_games(STEAM);
 
     let report = pc.ludusavi.back_up(None).unwrap();
@@ -578,6 +654,492 @@ fn backing_up_every_game_reports_progress() {
     drop(running_game);
     assert_eq!(report.failed, [CLOUD_GAME]);
     assert_eq!(report.backed_up, [GAME]);
+}
+
+// ---------- Save locations ----------
+
+#[test]
+fn save_locations_can_be_added_changed_and_reset() {
+    let pc = FakePc::with_cloud_game("locations");
+    let cloud = pc.folder.join("cloud saves");
+    let listed = cloud.to_string_lossy().into_owned();
+    let extra = pc.folder.join("[extra] saves");
+    fs::create_dir_all(&extra).unwrap();
+    let extra_text = extra.to_string_lossy().into_owned();
+    let set = |locations: &[&str]| {
+        let locations: Vec<String> = locations.iter().map(|text| text.to_string()).collect();
+        pc.ludusavi.set_save_locations(CLOUD_GAME, &locations)
+    };
+    let can_reset = || pc.ludusavi.save_locations(CLOUD_GAME).unwrap().can_reset;
+    assert_eq!(pc.locations(CLOUD_GAME), [(listed.clone(), true)]);
+    assert!(!can_reset());
+
+    // Added to what Ludusavi knows. Blanks and repeats don't count.
+    let key = r"HKEY_CURRENT_USER\Software\SaveShip Test Quest";
+    set(&[&listed, &extra_text, "", &extra_text.to_uppercase(), key]).unwrap();
+    let expected = [
+        (listed.clone(), true),
+        (extra_text.clone(), false),
+        (key.to_string(), false),
+    ];
+    assert_eq!(pc.locations(CLOUD_GAME), expected);
+    assert!(can_reset());
+    fs::write(extra.join("extra.sav"), "12345").unwrap();
+    pc.ludusavi.scan().unwrap();
+    assert_eq!(pc.game(CLOUD_GAME).save_bytes, 7 + 5);
+    pc.ludusavi.back_up(Some(CLOUD_GAME)).unwrap();
+    assert!(find_file(&pc.folder.join("backups"), "extra.sav").is_some());
+
+    // One of Ludusavi's own is left out, so only the other one is used from now on.
+    set(&[&extra_text]).unwrap();
+    assert_eq!(pc.locations(CLOUD_GAME), [(extra_text.clone(), true)]);
+    assert_eq!(pc.game(CLOUD_GAME).save_bytes, 5);
+    assert!(set(&[]).unwrap_err().contains("at least one"));
+
+    // A location that was already there may be gone, but a new one has to exist.
+    fs::remove_dir_all(&extra).unwrap();
+    let pattern = format!("{}/cloud*/*.sav", pc.folder.to_string_lossy());
+    let pattern = pattern.replace('\\', "/");
+    set(&[&extra_text, &pattern]).unwrap_err();
+    let kept = pc.locations(CLOUD_GAME).remove(0).0;
+    set(&[&kept, &pattern]).unwrap();
+    let expected = [(kept.clone(), false), (pattern, true)];
+    assert_eq!(pc.locations(CLOUD_GAME), expected);
+    assert!(set(&[&kept, r"C:\No Such\Saves"]).is_err());
+    assert_eq!(pc.locations(CLOUD_GAME), expected, "nothing changed");
+
+    pc.ludusavi.reset_save_locations(CLOUD_GAME).unwrap();
+    assert_eq!(pc.locations(CLOUD_GAME), [(listed, true)]);
+    assert_eq!(pc.game(CLOUD_GAME).save_bytes, 7);
+    assert_eq!(pc.game(CLOUD_GAME).backups.len(), 1, "backups stay");
+    assert_eq!(pc.read_cloud_save(), "cloud 1");
+}
+
+/// The old backup has files that the changed list no longer covers.
+#[test]
+fn removing_a_save_location_never_costs_a_save() {
+    let pc = FakePc::with_cloud_game("location-removed");
+    pc.ludusavi.back_up(Some(CLOUD_GAME)).unwrap();
+    let old = pc.game(CLOUD_GAME).backups.remove(0).id;
+    pc.write_cloud_save("cloud 2, never backed up");
+    let other = pc.folder.join("other saves");
+    fs::create_dir_all(&other).unwrap();
+    fs::write(other.join("other.sav"), "other").unwrap();
+    let only_other = [other.to_string_lossy().into_owned()];
+    pc.ludusavi
+        .set_save_locations(CLOUD_GAME, &only_other)
+        .unwrap();
+
+    let error = pc.ludusavi.restore(CLOUD_GAME, &old).unwrap_err();
+    assert!(error.contains("save locations first"), "{error}");
+    assert_eq!(pc.read_cloud_save(), "cloud 2, never backed up");
+
+    pc.ludusavi.reset_save_locations(CLOUD_GAME).unwrap();
+    let undo = pc.ludusavi.restore(CLOUD_GAME, &old).unwrap().undo_id;
+    assert_eq!(pc.read_cloud_save(), "cloud 1");
+    pc.ludusavi.restore(CLOUD_GAME, &undo.unwrap()).unwrap();
+    assert_eq!(pc.read_cloud_save(), "cloud 2, never backed up");
+}
+
+// ---------- Games that aren't from a store ----------
+
+impl FakePc {
+    /// Writes a file that may be in a new folder, and returns that folder.
+    fn write_at(&self, file: &str, text: &str) -> PathBuf {
+        let path = self.folder.join(file);
+        let folder = path.parent().unwrap().to_path_buf();
+        fs::create_dir_all(&folder).unwrap();
+        fs::write(path, text).unwrap();
+        folder
+    }
+
+    fn look_in_other_places(&mut self) {
+        let emulator = |folder: &str, label: &str| EmulatorFolder {
+            path: self.folder.join(folder),
+            label: label.into(),
+            groups: true,
+        };
+        self.ludusavi.places = OtherPlaces {
+            // The second one doesn't exist, which is fine.
+            emulators: vec![emulator("[emu]", "Emu"), emulator("No Such Emu", "Gone")],
+            libraries: vec![self.folder.join("My Games"), self.folder.join("No Such")],
+            ask_steam: false,
+        };
+    }
+
+    fn names(&self) -> Vec<String> {
+        let games = self.ludusavi.library().unwrap().games;
+        games.into_iter().map(|game| game.name).collect()
+    }
+}
+
+#[test]
+fn finds_saves_of_a_steam_emulator() {
+    let mut pc = FakePc::with_cloud_game("emulator");
+    pc.look_in_other_places();
+    pc.skip_cloud_games(STEAM);
+    assert!(pc.game(CLOUD_GAME).skipped);
+    let remote = pc.write_at("[emu]/RUNE/77/remote/slot.sav", "emulator 1");
+    pc.write_at("[emu]/77/stats.ini", "123");
+    pc.write_at("[emu]/settings/name.txt", "not a game");
+    pc.write_at("[emu]/+77/slot.sav", "not an App ID");
+    pc.ludusavi.scan().unwrap();
+
+    assert_eq!(pc.names(), [CLOUD_GAME, GAME]);
+    let game = pc.game(CLOUD_GAME);
+    assert_eq!(game.save_bytes, 7 + 10 + 3);
+    assert!(!game.skipped, "Steam doesn't have these saves in its cloud");
+    assert_eq!(game.sources, ["Emu", "RUNE"]);
+    assert!(!game.no_saves_confirmed && !game.can_rename);
+    let found = pc.locations(CLOUD_GAME);
+    assert_eq!(found.len(), 3);
+    assert!(found.iter().all(|(_, found)| *found), "{found:?}");
+    assert!(!pc.ludusavi.save_locations(CLOUD_GAME).unwrap().can_reset);
+
+    // Backing up and restoring work as always.
+    let back_up = || pc.ludusavi.back_up(Some(CLOUD_GAME)).unwrap().backed_up;
+    let read = || fs::read_to_string(remote.join("slot.sav")).unwrap();
+    assert_eq!(back_up(), [CLOUD_GAME]);
+    let old = pc.game(CLOUD_GAME).backups.remove(0).id;
+    fs::write(remote.join("slot.sav"), "emulator 2").unwrap();
+    let undo = pc.ludusavi.restore(CLOUD_GAME, &old).unwrap().undo_id;
+    assert_eq!(read(), "emulator 1");
+    pc.ludusavi.restore(CLOUD_GAME, &undo.unwrap()).unwrap();
+    assert_eq!(read(), "emulator 2");
+
+    // The user can leave one out, and that stays so after a scan.
+    let mut kept: Vec<String> = found.into_iter().map(|(text, _)| text).collect();
+    kept.retain(|text| !text.ends_with(r"RUNE\77"));
+    assert_eq!(kept.len(), 2);
+    pc.ludusavi.set_save_locations(CLOUD_GAME, &kept).unwrap();
+    pc.ludusavi.scan().unwrap();
+    assert_eq!(pc.game(CLOUD_GAME).save_bytes, 7 + 3);
+}
+
+#[test]
+fn names_games_the_game_list_doesnt_have() {
+    let mut pc = FakePc::with_cloud_game("emulator-unknown");
+    pc.look_in_other_places();
+    let saves = pc.write_at("[emu]/CODEX/78/remote/slot.sav", "unknown 1");
+    pc.write_at("[emu]/79/achievements.json", "{}");
+    pc.write_at("[emu]/79/stats/1.bin", "1");
+    pc.ludusavi.scan().unwrap();
+
+    let unknown = "Unknown game (78)";
+    assert_eq!(pc.names(), [CLOUD_GAME, GAME, unknown, "Unknown game (79)"]);
+    let game = pc.game(unknown);
+    assert_eq!((game.steam_id, game.save_bytes), (Some(78), 9));
+    assert_eq!(game.sources, ["CODEX"]);
+    assert!(game.can_rename && !game.no_saves_confirmed);
+    assert!(
+        pc.game("Unknown game (79)").no_saves_confirmed,
+        "only achievements"
+    );
+
+    // A name that is taken, or a game from the game list, can't be used.
+    for (old, new) in [
+        (unknown, CLOUD_GAME),
+        (unknown, GAME),
+        (unknown, " "),
+        (GAME, "X"),
+    ] {
+        assert!(pc.ludusavi.rename_game(old, new).is_err(), "{old} to {new}");
+    }
+    pc.ludusavi.set_excluded(unknown, true).unwrap();
+    pc.ludusavi.rename_game(unknown, "Indie Quest").unwrap();
+    assert_eq!(
+        pc.names(),
+        [CLOUD_GAME, "Indie Quest", GAME, "Unknown game (79)"]
+    );
+    let game = pc.game("Indie Quest");
+    assert!(game.excluded && game.can_rename && game.save_bytes == 9);
+    pc.ludusavi.scan().unwrap();
+    assert!(
+        pc.names().contains(&"Indie Quest".to_string()),
+        "the name stays"
+    );
+
+    // After a backup the name can't change, because the backups are filed under it.
+    pc.ludusavi.back_up(Some("Indie Quest")).unwrap();
+    assert!(!pc.game("Indie Quest").can_rename);
+    assert!(pc.ludusavi.rename_game("Indie Quest", "Other").is_err());
+    fs::write(saves.join("slot.sav"), "unknown 2").unwrap();
+    let id = pc.game("Indie Quest").backups[0].id.clone();
+    pc.ludusavi.restore("Indie Quest", &id).unwrap();
+    assert_eq!(
+        fs::read_to_string(saves.join("slot.sav")).unwrap(),
+        "unknown 1"
+    );
+}
+
+#[test]
+fn never_follows_a_junction_out_of_an_emulator_folder() {
+    let mut pc = FakePc::with_cloud_game("emulator-junction");
+    pc.look_in_other_places();
+    let saves = pc.write_at("[emu]/RUNE/77/remote/slot.sav", "emulator 1");
+    let outside = pc.write_at("outside/secret.txt", "not this game's");
+    let link = saves.with_file_name("link");
+    let mklink = format!(
+        r#"/c mklink /J "{}" "{}""#,
+        link.display(),
+        outside.display()
+    );
+    let made = std::process::Command::new("cmd")
+        .raw_arg(mklink)
+        .output()
+        .unwrap();
+    assert!(made.status.success() && link.exists(), "{made:?}");
+    pc.ludusavi.scan().unwrap();
+    assert_eq!(
+        pc.game(CLOUD_GAME).save_bytes,
+        7 + 10,
+        "the save, not the secret"
+    );
+
+    pc.ludusavi.back_up(Some(CLOUD_GAME)).unwrap();
+    let backups = pc.folder.join("backups");
+    assert!(find_file(&backups, "slot.sav").is_some());
+    assert!(find_file(&backups, "secret.txt").is_none());
+    assert_eq!(
+        fs::read_to_string(outside.join("secret.txt")).unwrap(),
+        "not this game's"
+    );
+}
+
+#[test]
+fn looks_in_emulator_folders_the_user_adds() {
+    let pc = FakePc::with_cloud_game("emulator-own");
+    let own = pc.write_at("My Emu/FitQuest/80/save.sav", "own 1");
+    let own = own.parent().unwrap().parent().unwrap().to_path_buf();
+    pc.ludusavi.set_emulator_folders(vec![own.clone()]).unwrap();
+    pc.ludusavi.scan().unwrap();
+    let game = pc.game("Unknown game (80)");
+    assert_eq!(
+        (game.save_bytes, game.sources),
+        (5, vec!["FitQuest".to_string()])
+    );
+
+    // Not the backup folder, nor one that doesn't exist.
+    for folder in [pc.folder.join("backups"), pc.folder.join("No Such")] {
+        assert!(pc.ludusavi.set_emulator_folders(vec![folder]).is_err());
+    }
+    // The settings screen doesn't forget them.
+    pc.ludusavi.save_preferences(Settings::default()).unwrap();
+    assert_eq!(pc.ludusavi.settings().unwrap().emulator_folders, [own]);
+}
+
+#[test]
+fn finds_the_first_save_a_game_makes_in_an_emulator() {
+    let mut pc = FakePc::with_cloud_game("emulator-first");
+    fs::remove_dir_all(pc.folder.join("cloud saves")).unwrap();
+    pc.look_in_other_places();
+    pc.ludusavi.scan().unwrap();
+    assert!(!pc.ludusavi.games_with_saves().contains(CLOUD_GAME));
+
+    pc.write_at("[emu]/RUNE/77/remote/slot.sav", "emulator 1");
+    let report = pc.ludusavi.back_up_after_playing(CLOUD_GAME).unwrap();
+    assert_eq!(report.backed_up, [CLOUD_GAME]);
+    assert!(find_file(&pc.folder.join("backups"), "slot.sav").is_some());
+}
+
+#[test]
+fn finds_saves_in_the_folder_of_a_game() {
+    let mut pc = FakePc::with_cloud_game("installed");
+    pc.look_in_other_places();
+    pc.write_at("My Games/Installed Quest/saves/1.sav", "12345");
+    pc.ludusavi.scan().unwrap();
+    assert_eq!(pc.game(INSTALLED_GAME).save_bytes, 5);
+    assert!(!pc.ludusavi.add_unlisted_saves().unwrap(), "nothing new");
+
+    // Folders of backups have the same names, but aren't games.
+    let library = pc.folder.join("My Games");
+    pc.ludusavi.set_backup_folder(library).unwrap();
+    assert!(pc.ludusavi.add_unlisted_saves().unwrap());
+    pc.ludusavi.scan().unwrap();
+    assert!(!pc.ludusavi.games_with_saves().contains(INSTALLED_GAME));
+}
+
+/// The very first scan has to read the game list before it can look for these.
+#[test]
+fn the_first_scan_already_finds_them() {
+    let mut pc = FakePc::new("emulator-new");
+    pc.look_in_other_places();
+    pc.write_at("[emu]/RUNE/77/slot.sav", "emulator 1");
+    assert_eq!(pc.ludusavi.game_list_modified(), 0);
+    pc.ludusavi.scan().unwrap();
+    let list = pc.folder.join("data/saveship-found-saves/list.json");
+    let list = fs::read_to_string(list).unwrap();
+    assert!(
+        list.contains("Unknown game (77)"),
+        "no game list has this ID: {list}"
+    );
+    assert_eq!(pc.game("Unknown game (77)").save_bytes, 10);
+    assert_eq!(pc.game(GAME).save_bytes, 9);
+}
+
+// ---------- Removing a game added by hand ----------
+
+/// This really uses the Recycle Bin, so each run leaves one tiny folder in there.
+#[test]
+fn a_game_added_by_hand_can_be_removed() {
+    let pc = FakePc::with_cloud_game("remove-game");
+    pc.back_up();
+    pc.ludusavi.set_excluded(GAME, true).unwrap();
+    assert!(pc.game(GAME).added_by_hand);
+    assert!(!pc.game(CLOUD_GAME).added_by_hand);
+
+    // A game from the game list stays, even with a location added by hand.
+    let extra = pc.write_at("extra/cloud.sav", "extra");
+    pc.add(CLOUD_GAME, &extra).unwrap();
+    assert!(!pc.game(CLOUD_GAME).added_by_hand);
+    for name in [CLOUD_GAME, "No Such Game"] {
+        assert!(pc.ludusavi.remove_game(name).is_err(), "{name}");
+    }
+    assert_eq!(pc.locations(CLOUD_GAME).len(), 2);
+
+    // Without the backup folder, its backups would bring it back, so nothing happens.
+    let backups = pc.folder.join("backups");
+    let away = pc.folder.join("backups away");
+    fs::rename(&backups, &away).unwrap();
+    assert!(pc.ludusavi.remove_game(GAME).is_err());
+    fs::rename(&away, &backups).unwrap();
+    assert!(pc.game(GAME).added_by_hand);
+
+    pc.ludusavi.remove_game(GAME).unwrap();
+    assert_eq!(pc.read("slot1.sav"), "version 1", "the save stays");
+    assert!(
+        !backups.join(GAME).exists(),
+        "the backups are in the Recycle Bin"
+    );
+    let games = pc.ludusavi.library().unwrap().games;
+    assert!(games.iter().all(|game| game.name != GAME));
+    assert!(pc.ludusavi.settings().unwrap().excluded_games.is_empty());
+
+    // A scan doesn't bring it back, and it can be added again.
+    pc.ludusavi.scan().unwrap();
+    assert!(!pc.ludusavi.games_with_saves().contains(GAME));
+    pc.add(GAME, &pc.saves).unwrap();
+    let game = pc.game(GAME);
+    assert!(game.added_by_hand && !game.excluded);
+    assert_eq!(game.save_bytes, 9);
+}
+
+// ---------- Games the user doesn't back up ----------
+
+#[test]
+fn an_excluded_game_is_only_backed_up_by_name() {
+    let pc = FakePc::new("excluded");
+    let old = pc.back_up();
+    pc.write("slot1.sav", "version 2");
+    pc.ludusavi.set_excluded(GAME, true).unwrap();
+    // Saving the settings screen must not forget it.
+    pc.ludusavi.save_preferences(Settings::default()).unwrap();
+
+    pc.ludusavi.scan().unwrap();
+    let game = pc.game(GAME);
+    assert!(game.excluded && game.changed);
+    assert_eq!(game.backups.len(), 1, "its backups stay");
+    for report in [
+        pc.ludusavi.back_up(None).unwrap(),
+        pc.ludusavi.back_up_after_playing(GAME).unwrap(),
+    ] {
+        assert_eq!(report.skipped, [GAME]);
+        assert!(report.backed_up.is_empty());
+    }
+    assert_eq!(pc.ids().len(), 1);
+
+    // A restore still backs up the current save first.
+    let undo = pc.ludusavi.restore(GAME, &old).unwrap().undo_id.unwrap();
+    assert_eq!(pc.read("slot1.sav"), "version 1");
+    pc.ludusavi.restore(GAME, &undo).unwrap();
+    assert_eq!(pc.read("slot1.sav"), "version 2");
+    pc.write("slot1.sav", "version 3");
+    pc.back_up();
+
+    pc.ludusavi.set_excluded(GAME, false).unwrap();
+    pc.write("slot1.sav", "version 4");
+    assert_eq!(pc.ludusavi.back_up(None).unwrap().backed_up, [GAME]);
+}
+
+/// This really uses the Recycle Bin, so each run leaves one tiny folder in there.
+#[test]
+fn removing_backups_only_affects_that_game() {
+    let pc = FakePc::with_cloud_game("remove");
+    pc.ludusavi.back_up(None).unwrap();
+    pc.write("slot1.sav", "version 2");
+    pc.back_up();
+
+    pc.ludusavi.remove_backups(GAME).unwrap();
+    assert!(pc.ids().is_empty());
+    assert!(!pc.folder.join("backups").join(GAME).exists());
+    assert_eq!(pc.read("slot1.sav"), "version 2", "the save stays");
+    assert_eq!(pc.game(CLOUD_GAME).backups.len(), 1, "other games too");
+
+    // There is nothing left to remove, and a game without a name can't remove everything.
+    for name in [GAME, "", ".", ".."] {
+        assert!(pc.ludusavi.remove_backups(name).is_err(), "{name}");
+    }
+    assert_eq!(pc.game(CLOUD_GAME).backups.len(), 1);
+    pc.back_up();
+}
+
+// ---------- Exporting ----------
+
+#[test]
+fn an_exported_zip_can_be_restored_from() {
+    let pc = FakePc::new("export");
+    let exported = pc.back_up();
+    pc.write("slot1.sav", "version 2");
+    pc.back_up();
+    fs::write(pc.folder.join("backups/my notes.txt"), "not a backup").unwrap();
+
+    let zip = pc.folder.join("export.zip");
+    let progress = RefCell::new(Vec::new());
+    let add = |done| progress.borrow_mut().push(done);
+    assert_eq!(pc.ludusavi.export_backups(&zip, add).unwrap(), 1);
+    assert_eq!(progress.borrow().first(), Some(&0.0));
+    assert_eq!(progress.borrow().last(), Some(&1.0));
+    assert!(!pc.folder.join("export.zip.part").exists());
+
+    // Unpack it somewhere else, the way Windows would.
+    let unpacked = pc.folder.join("unpacked");
+    let mut archive = zip::ZipArchive::new(fs::File::open(&zip).unwrap()).unwrap();
+    archive.extract(&unpacked).unwrap();
+    assert!(!unpacked.join("my notes.txt").exists());
+
+    pc.write("slot1.sav", "version 3");
+    let report = pc
+        .ludusavi
+        .restore_from(&unpacked, GAME, &exported)
+        .unwrap();
+    assert!(report.complete);
+    assert_eq!(pc.read("slot1.sav"), "version 1");
+}
+
+#[test]
+fn a_failed_export_leaves_everything_alone() {
+    let pc = FakePc::new("export-fails");
+    let zip = pc.folder.join("export.zip");
+    let export = |zip: &Path| pc.ludusavi.export_backups(zip, |_| {}).unwrap_err();
+    assert!(export(&zip).contains("no backups"));
+
+    pc.back_up();
+    let inside = pc.folder.join("backups").join("export.zip");
+    assert!(export(&inside).contains("outside"));
+    assert!(!inside.exists());
+
+    // One backup file can't be read, and there is an earlier export with the same name.
+    fs::write(&zip, "an earlier export").unwrap();
+    let stored = find_file(&pc.folder.join("backups"), "slot1.sav").unwrap();
+    let blocked = fs::OpenOptions::new()
+        .read(true)
+        .share_mode(0)
+        .open(stored)
+        .unwrap();
+    assert!(export(&zip).contains("didn't finish"));
+    drop(blocked);
+    assert_eq!(fs::read_to_string(&zip).unwrap(), "an earlier export");
+    assert!(!pc.folder.join("export.zip.part").exists());
 }
 
 // ---------- Restoring from another folder ----------
@@ -746,8 +1308,7 @@ fn refuses_to_replace_an_unknown_games_save_from_another_folder() {
     let pc = FakePc::new("other-unknown");
     let old_pc = pc.old_pc_backups();
     pc.write("slot1.sav", "version 2");
-    let path = pc.saves.to_string_lossy();
-    pc.ludusavi.remove_added_path(GAME, &path).unwrap();
+    pc.forget_game();
 
     let id = &pc.look(&old_pc)[0].id;
     let error = pc.ludusavi.restore_from(&old_pc, GAME, id).unwrap_err();

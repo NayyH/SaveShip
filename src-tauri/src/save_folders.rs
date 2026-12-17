@@ -1,8 +1,54 @@
 //! Turns a long list of save files into the few folders worth showing on a game's page.
 
 use std::collections::{BTreeMap, BTreeSet};
+use std::fs;
+use std::path::Path;
+use std::time::{SystemTime, UNIX_EPOCH};
 
 use crate::ludusavi::{ApiGame, Change};
+
+/// Stops looking after this many files, so a huge folder can't make the page slow.
+const MOST_FILES: usize = 20_000;
+
+/// When anything in a save folder (or a save file) last changed, in milliseconds since
+/// 1970. Links and junctions aren't followed. `None` for an empty or missing folder.
+pub fn last_changed(path: &Path) -> Option<u64> {
+    let meta = fs::symlink_metadata(path).ok()?;
+    if meta.is_file() {
+        return millis(meta.modified().ok()?);
+    }
+    let mut newest = None;
+    let mut left = MOST_FILES;
+    if meta.is_dir() {
+        newest_in(path, &mut newest, &mut left);
+    }
+    newest
+}
+
+fn newest_in(folder: &Path, newest: &mut Option<u64>, left: &mut usize) {
+    for entry in fs::read_dir(folder).into_iter().flatten().flatten() {
+        if *left == 0 {
+            return;
+        }
+        *left -= 1;
+        let Ok(kind) = entry.file_type() else {
+            continue;
+        };
+        if kind.is_dir() {
+            newest_in(&entry.path(), newest, left);
+        } else if kind.is_file() {
+            let time = entry.metadata().ok().and_then(|meta| meta.modified().ok());
+            if let Some(time) = time.and_then(millis) {
+                *newest = Some(newest.map_or(time, |newest| newest.max(time)));
+            }
+        }
+    }
+}
+
+fn millis(time: SystemTime) -> Option<u64> {
+    let since_1970 = time.duration_since(UNIX_EPOCH).ok()?;
+    u64::try_from(since_1970.as_millis()).ok()
+}
 
 /// This many folders side by side are shown as the one folder around them.
 const SIDE_BY_SIDE: usize = 3;
@@ -69,7 +115,7 @@ fn merge_side_by_side(mut folders: BTreeSet<String>) -> BTreeSet<String> {
 }
 
 /// True for folders that belong to Windows or to many programs, such as Documents.
-fn is_shared(folder: &str) -> bool {
+pub fn is_shared(folder: &str) -> bool {
     let lower = folder.to_lowercase();
     let parts: Vec<&str> = lower.split('/').collect();
     // Each line is the shape of a path. `_` stands for any one name, `..` for any number.

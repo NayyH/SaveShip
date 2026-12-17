@@ -5,11 +5,13 @@ use std::path::{Component, Path, PathBuf};
 
 use sysinfo::{ProcessRefreshKind, ProcessesToUpdate, System, UpdateKind};
 
+use crate::custom_games::contains;
+use crate::find_programs::FoundPrograms;
 use crate::library::GameFolders;
 
 /// Folders that many programs have. Some obscure games use these names too, so on their
 /// own they don't tell us anything.
-const COMMON_FOLDERS: [&str; 14] = [
+pub const COMMON_FOLDERS: [&str; 14] = [
     "games",
     "game",
     "steam",
@@ -38,15 +40,19 @@ impl Programs {
     }
 
     pub fn running(&mut self) -> Vec<PathBuf> {
+        self.with_ids().into_iter().map(|(_, path)| path).collect()
+    }
+
+    /// The same, with the number Windows gives each running program.
+    pub fn with_ids(&mut self) -> Vec<(u32, PathBuf)> {
         // Only ask Windows for each program's path, and only once, so this stays cheap.
         let only_paths = ProcessRefreshKind::nothing().with_exe(UpdateKind::OnlyIfNotSet);
         self.system
             .refresh_processes_specifics(ProcessesToUpdate::All, true, only_paths);
         self.system
             .processes()
-            .values()
-            .filter_map(|process| process.exe())
-            .map(Path::to_path_buf)
+            .iter()
+            .filter_map(|(id, process)| Some((id.as_u32(), process.exe()?.to_path_buf())))
             .collect()
     }
 }
@@ -59,6 +65,8 @@ pub struct GameMatcher<'a> {
     pub library: &'a BTreeSet<String>,
     /// Programs chosen by hand.
     pub programs: &'a BTreeMap<String, PathBuf>,
+    /// Where games were found by SaveShip.
+    pub found: &'a FoundPrograms,
 }
 
 impl GameMatcher<'_> {
@@ -84,6 +92,15 @@ impl GameMatcher<'_> {
             .collect();
         if !chosen.is_empty() {
             return chosen;
+        }
+        let found: Vec<String> = self
+            .found
+            .iter()
+            .filter(|(_, game)| contains(&game.folder, program))
+            .map(|(name, _)| name.clone())
+            .collect();
+        if !found.is_empty() {
+            return found;
         }
 
         let folders: Vec<String> = program
@@ -140,6 +157,7 @@ fn same_path(a: &Path, b: &Path) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::find_programs::FoundProgram;
 
     fn set(names: &[&str]) -> BTreeSet<String> {
         names.iter().map(|name| name.to_string()).collect()
@@ -155,10 +173,17 @@ mod tests {
             ("vague".into(), set(&["A", "B", "C", "D"])),
         ]);
         let programs = BTreeMap::from([("Odd One".into(), r"D:\Tools\odd.exe".into())]);
+        let found = FoundProgram {
+            folder: r"D:\app_77".into(),
+            program: r"D:\app_77\bin\a.exe".into(),
+            launcher: Default::default(),
+        };
+        let found = FoundPrograms::from([("Found One".into(), found)]);
         let matcher = GameMatcher {
             folders: &folders,
             library: &set(&["Stellar Blade", "Sequel", "My Own: Game"]),
             programs: &programs,
+            found: &found,
         };
         matcher.games(&[program.into()])
     }
@@ -176,6 +201,13 @@ mod tests {
     #[test]
     fn uses_programs_chosen_by_hand() {
         assert_eq!(games_for(r"d:\tools\ODD.exe"), set(&["Odd One"]));
+    }
+
+    #[test]
+    fn uses_folders_found_before() {
+        // Any program in the folder counts, in case the wrong one was picked as the game.
+        assert_eq!(games_for(r"d:\APP_77\other.exe"), set(&["Found One"]));
+        assert_eq!(games_for(r"D:\app_777\other.exe"), set(&[]));
     }
 
     #[test]

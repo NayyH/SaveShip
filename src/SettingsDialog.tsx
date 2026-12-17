@@ -1,7 +1,9 @@
 import { useEffect, useState, type FormEvent } from "react";
 import {
   getSettings,
+  pickFolder,
   saveSettings,
+  setEmulatorFolders,
   setStartWithWindows,
   type Platform,
   type Settings,
@@ -21,16 +23,22 @@ const PLATFORMS: [Platform, string][] = [
 interface Props {
   /** Asks for a folder and saves it. */
   onChooseFolder: () => Promise<void>;
+  /** False while a backup or a restore is running. */
+  canExport: boolean;
+  onExport: () => void;
   onKeyChanged: () => void;
   /** Called after a change that the library shows too. */
   onCloudChanged: () => void;
+  /** Called after an emulator folder was added or removed, so the library can be rescanned. */
+  onEmulatorFoldersChanged: () => void;
   onShowAbout: () => void;
   onClose: () => void;
 }
 
 /** Every change is saved right away, except the API key, which is checked first. */
 export function SettingsDialog(props: Props) {
-  const { onChooseFolder, onKeyChanged, onCloudChanged, onShowAbout, onClose } = props;
+  const { onChooseFolder, canExport, onExport } = props;
+  const { onKeyChanged, onCloudChanged, onEmulatorFoldersChanged, onShowAbout, onClose } = props;
   const [settings, setSettings] = useState<Settings | null>(null);
   const [key, setKey] = useState("");
   const [keyStatus, setKeyStatus] = useState<string | null>(null);
@@ -87,6 +95,15 @@ export function SettingsDialog(props: Props) {
     if (await change(part)) onCloudChanged();
   }
 
+  async function changeEmulatorFolders(folders: string[]) {
+    if (await apply(() => setEmulatorFolders(folders))) onEmulatorFoldersChanged();
+  }
+
+  async function addEmulatorFolder() {
+    const folder = await pickFolder("Choose a folder where an emulator keeps saves");
+    if (folder && settings) await changeEmulatorFolders([...settings.emulatorFolders, folder]);
+  }
+
   // Keep showing a number that was set in the file by hand.
   const keepChoices = [...new Set([...KEEP_CHOICES, settings.keepBackups])].sort((a, b) => a - b);
 
@@ -107,6 +124,12 @@ export function SettingsDialog(props: Props) {
         </span>
         <button disabled={saving} onClick={() => void apply(onChooseFolder)}>
           {settings.backupFolder ? "Change" : "Choose folder"}
+        </button>
+      </div>
+      <div className="setting">
+        <span className="grow">Export backups to a zip file</span>
+        <button disabled={saving || !canExport || !settings.backupFolder} onClick={onExport}>
+          Export
         </button>
       </div>
       <label className="setting">
@@ -143,6 +166,28 @@ export function SettingsDialog(props: Props) {
             {label}
           </label>
         ))}
+      </div>
+
+      <h3>Emulator save folders</h3>
+      {settings.emulatorFolders.map((folder) => (
+        <div key={folder} className="setting">
+          <span className="grow selectable">{folder}</span>
+          <button
+            disabled={saving}
+            onClick={() => {
+              const left = settings.emulatorFolders.filter((other) => other !== folder);
+              void changeEmulatorFolders(left);
+            }}
+          >
+            Remove
+          </button>
+        </div>
+      ))}
+      <div className="setting">
+        <span className="grow">Add a folder where an emulator keeps saves</span>
+        <button disabled={saving} onClick={() => void addEmulatorFolder()}>
+          Add folder
+        </button>
       </div>
 
       <h3>Automatic backups</h3>

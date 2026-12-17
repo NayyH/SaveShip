@@ -17,10 +17,11 @@ use serde::Serialize;
 use crate::library::has_saves;
 use crate::ludusavi::{ApiBackup, ApiGame, Change, Ludusavi};
 use crate::other_folders::same_folder;
+use crate::recycle_bin::recycle;
 
 const BEFORE_RESTORE: &str = "Before a restore";
 const CANT_BACK_UP: &str = "Nothing was restored, because your current save couldn't be backed up \
-    first. If you added this game by hand, add its save folder again.";
+    first. Check its save locations.";
 /// Windows limits how long a command can be, so name at most this many games at once.
 const NAMES_AT_ONCE: usize = 100;
 /// Ludusavi only answers when it is done. So a backup of every game is split into at most
@@ -78,15 +79,15 @@ impl Ludusavi {
         }
     }
 
-    /// Backs up every game, except those the cloud setting leaves out.
+    /// Backs up every game, except those that are left out.
     fn back_up_all(&self, progress: impl Fn(f64)) -> Result<BackupReport, String> {
-        let cloud_games = self.skipped_cloud_games();
+        let left_out = self.left_out_games();
         let mut total = BackupReport::default();
         let mut names = Vec::new();
         // If Ludusavi doesn't know one of the names it gets, it backs up nothing at all. So
         // ask it for the names right before. This also says which saves changed.
         for (name, game) in self.preview_backup("--no-manifest-update", None)?.games {
-            if cloud_games.contains(&name) {
+            if left_out.contains(&name) {
                 total.skipped.push(name);
             } else if game.change == Change::Same && !game.has_failures() {
                 total.unchanged.push(name);
@@ -130,7 +131,7 @@ impl Ludusavi {
     pub fn back_up_after_playing(&self, game: &str) -> Result<BackupReport, String> {
         let _busy = self.one_at_a_time();
         self.rescan_game(game)?;
-        if self.skipped_cloud_games().contains(game) {
+        if self.left_out_games().contains(game) {
             return Ok(BackupReport {
                 skipped: vec![game.to_string()],
                 ..BackupReport::default()
@@ -169,6 +170,8 @@ impl Ludusavi {
             self.edit_backup(game, id, &["--lock"])?;
         }
         let result = self.back_up_then_restore(source, game, id);
+        // The files it just wrote shouldn't count as the game saving.
+        self.note_own_changes();
         if must_lock {
             // If this fails the backup just stays locked, which is harmless.
             let _ = self.edit_backup(game, id, &["--unlock"]);
@@ -241,7 +244,7 @@ impl Ludusavi {
             if item.is_none_or(|item| item.change != Change::Same) {
                 return Err(format!(
                     "Nothing was restored, because {path} would be replaced and isn't in a backup. \
-                     If you added this game by hand, add its save folder again."
+                     Add its folder to the game's save locations first."
                 ));
             }
         }
@@ -250,6 +253,27 @@ impl Ludusavi {
             let _ = self.edit_backup(game, &newest.name, &["--comment", BEFORE_RESTORE]);
         }
         Ok(newest.name.clone())
+    }
+
+    /// Moves all backups of one game to the Recycle Bin. Its current save stays as it is.
+    pub fn remove_backups(&self, game: &str) -> Result<(), String> {
+        let _busy = self.one_at_a_time();
+        self.recycle_backups(game)
+    }
+
+    /// The same. Only call this while holding `one_at_a_time`.
+    pub fn recycle_backups(&self, game: &str) -> Result<(), String> {
+        let own_folder = self.backup_folder()?;
+        let (folder, _) = self.backups_of(&own_folder, game)?;
+        // Every game has its own folder in there. Never remove anything else.
+        let parent = folder.parent();
+        if !parent.is_some_and(|parent| same_folder(parent, &own_folder)) {
+            return Err(format!("{} is not a game's folder.", folder.display()));
+        }
+        recycle(&folder)?;
+        // Only affects whether the save counts as changed, and the next scan corrects it.
+        let _ = self.rescan_game(game);
+        Ok(())
     }
 
     /// Every game's backups, newest first.
