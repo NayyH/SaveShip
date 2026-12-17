@@ -8,9 +8,13 @@ use std::collections::BTreeMap;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Mutex, MutexGuard};
+use std::time::Instant;
 
 use serde::Deserialize;
+
+use crate::unlisted_saves::OtherPlaces;
 
 // ---------- What we read from Ludusavi ----------
 // Ludusavi leaves fields out when they are false or empty. `#[serde(default)]` on a
@@ -90,8 +94,14 @@ pub struct Ludusavi {
     /// SaveShip's own data folder. Ludusavi's config lives in a subfolder of it,
     /// so a separately installed Ludusavi is never touched.
     pub data_dir: PathBuf,
+    /// Where else to look for saves.
+    pub places: OtherPlaces,
     busy: Mutex<()>,
     editing_settings: Mutex<()>,
+    /// How many full scans have finished, so others can notice a new one.
+    scans: AtomicU64,
+    /// When SaveShip itself last wrote saves, in a restore.
+    own_changes: Mutex<Option<Instant>>,
 }
 
 impl Ludusavi {
@@ -99,9 +109,28 @@ impl Ludusavi {
         Self {
             exe,
             data_dir,
+            places: OtherPlaces::default(),
             busy: Mutex::new(()),
             editing_settings: Mutex::new(()),
+            scans: AtomicU64::new(0),
+            own_changes: Mutex::new(None),
         }
+    }
+
+    pub fn scans(&self) -> u64 {
+        self.scans.load(Ordering::Relaxed)
+    }
+
+    pub fn count_scan(&self) {
+        self.scans.fetch_add(1, Ordering::Relaxed);
+    }
+
+    pub fn note_own_changes(&self) {
+        *self.own_changes.lock().unwrap_or_else(|e| e.into_inner()) = Some(Instant::now());
+    }
+
+    pub fn own_changes(&self) -> Option<Instant> {
+        *self.own_changes.lock().unwrap_or_else(|e| e.into_inner())
     }
 
     /// The same Ludusavi, but with its config file somewhere else.

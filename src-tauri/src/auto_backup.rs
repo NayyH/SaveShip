@@ -2,6 +2,7 @@
 //! All of this runs on one background thread that looks around every few seconds.
 
 use std::collections::{BTreeMap, BTreeSet};
+use std::path::PathBuf;
 use std::thread;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
@@ -10,6 +11,7 @@ use tauri::{AppHandle, Emitter, Manager};
 use tauri_plugin_notification::NotificationExt;
 
 use crate::AppState;
+use crate::folder_watch::FolderWatch;
 use crate::library::GameFolders;
 use crate::ludusavi::Ludusavi;
 use crate::running_games::{GameMatcher, Programs};
@@ -19,6 +21,8 @@ const LOOK_EVERY: Duration = Duration::from_secs(5);
 const WAIT_AFTER_CLOSING: Duration = Duration::from_secs(15);
 const WAIT_BEFORE_RETRY: Duration = Duration::from_secs(60);
 const TRIES: u32 = 3;
+/// Backups because an emulator folder changed are at least this far apart for each game.
+const TIME_BETWEEN_CHANGES: Duration = Duration::from_secs(10 * 60);
 
 const ONE_DAY: u64 = 24 * 60 * 60;
 const DAILY_FILE: &str = "last-daily-backup.json";
@@ -71,6 +75,10 @@ struct Watcher {
     /// Which version of Ludusavi's game list `folders` came from.
     folders_from: Option<u64>,
     tracker: Tracker,
+    /// Emulator folders, where a game can save without SaveShip seeing it run.
+    emulator_folders: FolderWatch,
+    /// When a change in those last led to a backup of each game.
+    changes_backed_up: BTreeMap<String, Instant>,
 }
 
 impl Watcher {
@@ -103,8 +111,10 @@ impl Watcher {
         };
         let games = matcher.games(&programs.running());
         let playing = games.iter().any(|name| library.contains(name));
+        let now = Instant::now();
+        self.plan_for_changed_folders(app, ludusavi, &games, now);
 
-        let closed = self.tracker.update(games, Instant::now());
+        let closed = self.tracker.update(games, now);
         for game in closed {
             if !settings.auto_backup || settings.backup_folder.is_none() {
                 self.tracker.done(&game);
@@ -126,6 +136,47 @@ impl Watcher {
             }
         }
         playing
+    }
+
+    /// Plans a backup of each game whose emulator folder changed, once it has been quiet.
+    fn plan_for_changed_folders(
+        &mut self,
+        app: &AppHandle,
+        ludusavi: &Ludusavi,
+        running: &BTreeSet<String>,
+        now: Instant,
+    ) {
+        self.emulator_folders.refresh(ludusavi);
+        let quiet = self
+            .emulator_folders
+            .quiet_folders(now, ludusavi.own_changes());
+        if quiet.is_empty() {
+            return;
+        }
+        // A folder SaveShip doesn't know yet is a game's first save.
+        let is_new = |folder: &PathBuf| ludusavi.emulator_game_in(folder).is_none();
+        if quiet.iter().any(is_new) && ludusavi.add_new_emulator_games().is_ok() {
+            let _ = app.emit("library-changed", ());
+        }
+        for folder in quiet {
+            let Some(game) = ludusavi.emulator_game_in(&folder) else {
+                continue;
+            };
+            // While it runs, the backup after it closes takes care of this.
+            if running.contains(&game) {
+                continue;
+            }
+            // Each backup can push out the oldest one, so not too often.
+            if let Some(last) = self.changes_backed_up.get(&game)
+                && now.saturating_duration_since(*last) < TIME_BETWEEN_CHANGES
+            {
+                self.emulator_folders
+                    .later(folder, *last + TIME_BETWEEN_CHANGES);
+                continue;
+            }
+            self.tracker.back_up_soon(&game, now);
+            self.changes_backed_up.insert(game, now);
+        }
     }
 }
 
@@ -167,6 +218,15 @@ impl Tracker {
 
         let ready = self.closed.iter().filter(|(_, c)| c.back_up_at <= now);
         ready.map(|(game, _)| game.clone()).collect()
+    }
+
+    /// Backs up a game at the next look, unless it is already planned.
+    fn back_up_soon(&mut self, game: &str, now: Instant) {
+        let closed = Closed {
+            back_up_at: now,
+            tries: 0,
+        };
+        self.closed.entry(game.to_string()).or_insert(closed);
     }
 
     fn done(&mut self, game: &str) {

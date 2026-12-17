@@ -13,6 +13,7 @@ use crate::cloud_games::Platforms;
 use crate::ludusavi::{ApiGame, ApiOutput, Change, Ludusavi};
 use crate::running_games::simplify;
 use crate::save_folders::save_folders;
+use crate::unlisted_saves::is_achievement_or_stats;
 
 // ---------- What we send to React ----------
 // `Serialize` lets Tauri turn these into JSON. `camelCase` gives TypeScript-style names.
@@ -53,6 +54,14 @@ pub struct Game {
     pub program: Option<PathBuf>,
     /// The program SaveShip found by itself.
     pub found_program: Option<PathBuf>,
+    /// Added by hand and not in Ludusavi's game list, so it can be removed again.
+    pub added_by_hand: bool,
+    /// The emulators its saves came from, such as "RUNE". Empty for other games.
+    pub sources: Vec<String>,
+    /// Found in an emulator folder, but only achievements, stats or play time.
+    pub no_saves_confirmed: bool,
+    /// SaveShip named it, and it has no backups yet, so the name can still change.
+    pub can_rename: bool,
 }
 
 // ---------- Files SaveShip keeps in its data folder ----------
@@ -74,6 +83,8 @@ struct LastScan {
 struct ScanDetails {
     save_folders: Vec<String>,
     changed: bool,
+    /// Every file only keeps achievements, stats or play time.
+    only_extras: bool,
 }
 
 impl LastScan {
@@ -85,9 +96,13 @@ impl LastScan {
             return;
         };
         self.games.insert(name.to_string(), save_bytes(game));
+        let files = game.files.iter();
+        let mut on_this_pc = files.filter(|(_, file)| file.change != Change::Removed);
         let details = ScanDetails {
             save_folders: save_folders(game),
             changed: game.change == Change::Different,
+            only_extras: game.registry.is_empty()
+                && on_this_pc.all(|(path, _)| is_achievement_or_stats(path)),
         };
         self.details.insert(name.to_string(), details);
     }
@@ -129,7 +144,16 @@ impl Ludusavi {
     /// Finds every game with saves on this PC. Copies and changes no saves.
     pub fn scan(&self) -> Result<(), String> {
         let _busy = self.one_at_a_time();
-        let output = self.preview_backup("--try-manifest-update", None)?;
+        // This needs Ludusavi's game list, which the very first scan still has to download.
+        // If it goes wrong, the rest of the scan is still worth having.
+        let is_first = self.game_list_modified() == 0;
+        if !is_first {
+            let _ = self.add_unlisted_saves();
+        }
+        let mut output = self.preview_backup("--try-manifest-update", None)?;
+        if is_first && self.add_unlisted_saves().unwrap_or(false) {
+            output = self.preview_backup("--no-manifest-update", None)?;
+        }
         let mut scan = LastScan {
             incomplete: output.errors.some_games_failed,
             games: BTreeMap::new(),
@@ -138,7 +162,9 @@ impl Ludusavi {
         for (name, game) in &output.games {
             scan.set(name, Some(game));
         }
-        self.save_last_scan(&scan)
+        self.save_last_scan(&scan)?;
+        self.count_scan();
+        Ok(())
     }
 
     /// What a backup of one game, or of every game, would do. Changes nothing.
@@ -162,6 +188,8 @@ impl Ludusavi {
         let Some(mut last) = self.last_scan() else {
             return Ok(()); // The first full scan will pick the game up.
         };
+        // The game may have made its first save just now.
+        let _ = self.add_unlisted_saves();
         let output = self.preview_backup("--no-manifest-update", Some(name))?;
         last.set(name, output.games.get(name));
         self.save_last_scan(&last)
@@ -204,6 +232,7 @@ impl Ludusavi {
                 let game = games.entry(name).or_default();
                 game.save_folders = details.save_folders;
                 game.changed = details.changed;
+                game.no_saves_confirmed = details.only_extras;
             }
         }
         if library.backup_folder.is_some() {
@@ -216,21 +245,38 @@ impl Ludusavi {
                 Err(problem) => library.backup_problem = Some(problem),
             }
         }
-        for name in self.custom_games()?.into_keys() {
-            games.entry(name).or_default();
+        let custom: BTreeSet<String> = self.custom_games()?.into_keys().collect();
+        for name in &custom {
+            games.entry(name.clone()).or_default();
         }
+        // Without Ludusavi's list, no game offers to be removed.
+        let listed = self.listed_names().ok();
+        let is_added_by_hand = |name: &String| {
+            custom.contains(name) && listed.as_ref().is_some_and(|listed| !listed.contains(name))
+        };
 
         let steam_ids = self
             .read_game_list("steam-ids.json", pick_steam_ids)
             .unwrap_or_default();
         let skipped = self.skipped_cloud_games();
         let mut found = self.found_programs();
+        let emulator_games = self.emulator_games();
         for (name, mut game) in games {
             game.skipped = skipped.contains(&name);
             game.excluded = settings.excluded_games.contains(&name);
             game.steam_id = steam_ids.get(&name).copied();
+            let only_extras = std::mem::take(&mut game.no_saves_confirmed);
+            if let Some(emulator) = emulator_games.get(&name) {
+                game.steam_id = game.steam_id.or(Some(emulator.id));
+                let labels = emulator.folders.iter().map(|folder| folder.label.clone());
+                game.sources = labels.collect::<BTreeSet<String>>().into_iter().collect();
+                // Only for these, because the list of such files is made for emulators.
+                game.no_saves_confirmed = only_extras;
+                game.can_rename = emulator.own_name && game.backups.is_empty();
+            }
             game.program = settings.programs.remove(&name);
             game.found_program = found.remove(&name).map(|found| found.program);
+            game.added_by_hand = is_added_by_hand(&name);
             game.name = name;
             library.games.push(game);
         }
@@ -280,21 +326,41 @@ impl Ludusavi {
         file: &str,
         pick: fn(GameList) -> T,
     ) -> Result<T, String> {
+        self.until_the_list_changes(file, || {
+            let json = self.run_json(&["--no-manifest-update", "manifest", "show", "--api"])?;
+            Ok(pick(parse_game_list(&json)?))
+        })
+    }
+
+    /// Runs `make`, or reuses its saved result if Ludusavi's game list is unchanged.
+    pub fn until_the_list_changes<T: Serialize + DeserializeOwned>(
+        &self,
+        file: &str,
+        make: impl FnOnce() -> Result<T, String>,
+    ) -> Result<T, String> {
         let list_modified = self.game_list_modified();
         if let Some(saved) = self.load_data::<FromGameList<T>>(file)
             && saved.list_modified == list_modified
         {
             return Ok(saved.data);
         }
-
-        let json = self.run_json(&["--no-manifest-update", "manifest", "show", "--api"])?;
-        let picked = FromGameList {
+        let made = FromGameList {
             list_modified,
-            data: pick(parse_game_list(&json)?),
+            data: make()?,
         };
         // Failing to save this only makes the next launch slower, so ignore it.
-        let _ = self.save_data(file, &picked);
-        Ok(picked.data)
+        let _ = self.save_data(file, &made);
+        Ok(made.data)
+    }
+
+    /// Takes a game out of the last scan.
+    /// Only call this while holding `one_at_a_time`.
+    pub fn forget_scanned(&self, name: &str) -> Result<(), String> {
+        let Some(mut last) = self.last_scan() else {
+            return Ok(());
+        };
+        last.set(name, None);
+        self.save_last_scan(&last)
     }
 }
 
@@ -313,7 +379,7 @@ fn parse_game_list(json: &str) -> Result<GameList, String> {
     serde_json::from_str(json).map_err(|e| format!("Could not read Ludusavi's game list: {e}"))
 }
 
-fn pick_steam_ids(list: GameList) -> BTreeMap<String, u32> {
+pub fn pick_steam_ids(list: GameList) -> BTreeMap<String, u32> {
     list.into_iter()
         .filter_map(|(name, game)| game.steam.id.map(|id| (name, id)))
         .collect()

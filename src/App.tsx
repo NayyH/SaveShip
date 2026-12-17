@@ -12,6 +12,7 @@ import { GameMenu, type GameActions } from "./GameMenu";
 import { LocationsDialog } from "./LocationsDialog";
 import { ProgramDialog } from "./ProgramDialog";
 import { ProgressBar, toPercent, type Progress } from "./ProgressBar";
+import { RenameDialog } from "./RenameDialog";
 import { RestoreDialog } from "./RestoreDialog";
 import { SettingsDialog } from "./SettingsDialog";
 import { usePosters } from "./usePosters";
@@ -21,6 +22,8 @@ import "./App.css";
 
 const NO_GAMES: Game[] = [];
 const SORTS = Object.keys(SORT_LABELS) as Sort[];
+/** How long a short message stays in the top bar. */
+const MESSAGE_MS = 6000;
 
 interface Notice {
   text: string;
@@ -70,6 +73,10 @@ export default function App() {
   const [menu, setMenu] = useState<{ name: string; x: number; y: number } | null>(null);
   /** The game to exclude, while warning that its backups are removed. */
   const [askingExclude, setAskingExclude] = useState<Game | null>(null);
+  /** The game added by hand to remove, while asking first. */
+  const [askingRemove, setAskingRemove] = useState<Game | null>(null);
+  /** The game to give another name. */
+  const [renameFor, setRenameFor] = useState<string | null>(null);
   /** The game to choose a program for. */
   const [programFor, setProgramFor] = useState<string | null>(null);
   /** What was found in a folder to restore from, until the user confirms or cancels. */
@@ -133,6 +140,19 @@ export default function App() {
     });
     return () => void stop.then((stop) => stop());
   }, [refresh]);
+
+  // A game can also turn up in the background, when it first saves in an emulator folder.
+  useEffect(() => {
+    const stop = api.onLibraryChanged(() => void refresh().catch(() => undefined));
+    return () => void stop.then((stop) => stop());
+  }, [refresh]);
+
+  // Good news goes away by itself. Problems stay, and so does a way to undo.
+  useEffect(() => {
+    if (!notice || notice.error || notice.action) return;
+    const timer = setTimeout(() => setNotice(null), MESSAGE_MS);
+    return () => clearTimeout(timer);
+  }, [notice]);
 
   /** Runs one action, shows its result, and updates the grid. */
   async function perform(label: string, action: () => Promise<Notice>) {
@@ -212,7 +232,7 @@ export default function App() {
       if (name) {
         if (report.backedUp.length > 0) return { text: `Backed up ${name}.` };
         return report.unchanged.length > 0
-          ? { text: `${name} hasn't changed since its last backup, so there was nothing to do.` }
+          ? { text: `${name} hasn't changed since its last backup.` }
           : { error: true, text: `No saves of ${name} were found to back up.` };
       }
       const unchanged = report.unchanged.length;
@@ -357,7 +377,19 @@ export default function App() {
       else if (game.backups.length > 0) setAskingExclude(game);
       else void exclude(game);
     },
+    onRemove: game.addedByHand ? () => setAskingRemove(game) : undefined,
   });
+
+  /** Takes out a game added by hand. Its saves stay, its backups go to the Recycle Bin. */
+  const removeGame = ({ name, backups }: Game) =>
+    perform("Removing the game…", async () => {
+      await api.removeGame(name);
+      setOpenGame(null);
+      return {
+        text:
+          `Removed ${name}.` + (backups.length > 0 ? " Its backups are in the Recycle Bin." : ""),
+      };
+    });
 
   const setPoster = (game: Game, image: string | null) =>
     perform("Saving the poster…", async () => {
@@ -380,6 +412,7 @@ export default function App() {
   const matching = searchAndSort(games, search, sort);
   const visible = excluded === "show" ? matching : matching.filter((game) => !isLeftOut(game));
   const hiddenMatches = matching.length - visible.length;
+  const anyAddedByHand = visible.some((game) => game.addedByHand);
   const excludedCount = games.filter(isLeftOut).length;
   const totalBytes = games.reduce((sum, game) => sum + game.saveBytes, 0);
   const selected = games.find((game) => game.name === openGame);
@@ -387,6 +420,9 @@ export default function App() {
 
   const busyText =
     busy && typeof progress === "number" ? `${busy} ${toPercent(progress)}%` : busy;
+
+  /** Good news, shown in place of the number of games. Only problems get a box. */
+  const message = !busyText && !selected && notice && !notice.error ? notice : null;
 
   const noticeBox = notice && (
     <div className={notice.error ? "notice error" : "notice"} role={notice.error ? "alert" : "status"}>
@@ -417,12 +453,18 @@ export default function App() {
       <header>
         <h1>SaveShip</h1>
         <p className="summary" role="status">
-          {busyText ??
-            (scanning
-              ? "Scanning for saves…"
-              : library &&
-                (visible.length < games.length ? `${visible.length} of ` : "") +
-                  `${countGames(games.length)}, ${formatBytes(totalBytes)}`)}
+          <span title={message?.text}>
+            {busyText ??
+              message?.text ??
+              (scanning
+                ? "Scanning for saves…"
+                : library &&
+                  (visible.length < games.length ? `${visible.length} of ` : "") +
+                    `${countGames(games.length)}, ${formatBytes(totalBytes)}`)}
+          </span>
+          {message?.action && (
+            <button onClick={message.action.run}>{message.action.label}</button>
+          )}
         </p>
         <input
           type="search"
@@ -468,7 +510,7 @@ export default function App() {
           onListView={(on) => setView(on ? "list" : "grid")}
           onShowExcluded={(on) => setExcluded(on ? "show" : "hide")}
         />
-        {!selected && noticeBox}
+        {!selected && notice?.error && noticeBox}
       </header>
 
       <main>
@@ -548,6 +590,7 @@ export default function App() {
                 {...shared}
                 busy={busy !== null}
                 actions={actionsFor(game)}
+                roomToRemove={anyAddedByHand}
               />
             ) : (
               <GameCard key={game.name} {...shared} poster={posters[game.name]} />
@@ -579,6 +622,11 @@ export default function App() {
           onRestoreFromFolder={() => setAskingRestore({ game: selected })}
           onEditLocations={() => setLocationsFor(selected.name)}
           onToggleExcluded={actionsFor(selected).onToggleExcluded}
+          onRemove={actionsFor(selected).onRemove}
+          onRename={() => setRenameFor(selected.name)}
+          onOpenFolder={(path) =>
+            void api.openFolder(path).catch((reason) => setNotice({ error: true, text: String(reason) }))
+          }
           onChooseProgram={() => setProgramFor(selected.name)}
           onForgetProgram={() => void setProgram(selected.name, null)}
           onChoosePoster={() => void choosePoster(selected)}
@@ -644,6 +692,37 @@ export default function App() {
           )}
         </ConfirmDialog>
       )}
+      {renameFor !== null && (
+        <RenameDialog
+          name={renameFor}
+          onRenamed={(name) => {
+            setRenameFor(null);
+            setOpenGame(name);
+            void perform("Saving…", async () => ({ text: `Renamed ${renameFor} to ${name}.` }));
+          }}
+          onClose={() => setRenameFor(null)}
+        />
+      )}
+      {askingRemove && (
+        <ConfirmDialog
+          title={`Remove ${askingRemove.name}?`}
+          onCancel={() => setAskingRemove(null)}
+          onContinue={() => {
+            setAskingRemove(null);
+            void removeGame(askingRemove);
+          }}
+        >
+          <p>SaveShip forgets this game and stops backing it up. Its saves stay where they are.</p>
+          {askingRemove.backups.length > 0 && (
+            <p>Its backups ({askingRemove.backups.length}) are moved to the Recycle Bin.</p>
+          )}
+          {askingRemove.backups.length > 0 && !hasSaves(askingRemove) && (
+            <p>
+              <strong>This game has no save on this PC, so these backups are the only copy.</strong>
+            </p>
+          )}
+        </ConfirmDialog>
+      )}
       {askingRestore && (
         <RestoreWarning
           {...askingRestore}
@@ -682,6 +761,7 @@ export default function App() {
           onExport={() => void exportBackups()}
           onKeyChanged={retryMissing}
           onCloudChanged={() => void refresh().catch(() => undefined)}
+          onEmulatorFoldersChanged={() => void scan()}
           onShowAbout={() => setShowAbout(true)}
           onClose={() => setShowSettings(false)}
         />

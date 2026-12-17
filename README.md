@@ -4,6 +4,13 @@ A Windows app that backs up your PC game saves and shows them as a poster librar
 
 - Backs up a game about 15 seconds after it closes, and everything once a day if you turn that on
 - Looks for a game's saves in every place Ludusavi knows. On the game's page you can change those, or add your own: a folder, a file or a registry key, with Ludusavi's `<winDocuments>`, `*` and so on
+- Also finds the saves of games that aren't from a store: in the folders Steam emulators use (Goldberg, GSE, CODEX, RUNE, EMPRESS and others), and in the games' own folders if those are in `Games` or `GOG Games` on any drive. Those folders are listed in `src-tauri/emulator-folders.json`, and you can add your own in Settings
+  - A game Ludusavi doesn't know gets its name from Steam, or is called "Unknown game (App ID)". You can rename it until its first backup
+  - A small label such as "RUNE" shows where the saves came from. If only achievement or stats files were found, it says "No save files confirmed"
+  - When a game writes to such a folder, SaveShip backs it up once nothing has changed for 10 seconds, but not while the game is running, and at most once every 10 minutes per game
+  - Links and junctions inside those folders aren't followed
+- Shows when each save folder last changed, with a button to open it
+- Games you added yourself can be removed again. Their saves stay, and their backups go to the Recycle Bin
 - Finds your installed games by itself, to notice when they close. If it misses one, choose its program on the game's page, or while adding the game
 - Keeps running next to the clock when you close the window. Right-click its icon to quit
 - Keeps every backup in one folder: `SaveShip` in your Documents, or another one you choose or type next to "Back up to". Backups you already made stay in the old folder
@@ -51,6 +58,8 @@ The last lines it prints say where the installer is. To change the icon, edit `s
 - `src-tauri/src/save_folders.rs`: sums up a game's save files as a few folders
 - `src-tauri/src/custom_games.rs`: games added by hand, and changed save locations
 - `src-tauri/src/locations.rs`: how save locations are written, and which ones are refused
+- `src-tauri/src/unlisted_saves.rs`: finds saves of games that aren't from a store
+- `src-tauri/src/folder_watch.rs`: notices when a game writes to an emulator folder
 - `src-tauri/src/cloud_games.rs`: works out which games the cloud setting leaves out
 - `src-tauri/src/find_programs.rs`: finds the installed games and their programs
 - `src-tauri/src/running_games.rs`: works out which games are running
@@ -65,7 +74,7 @@ The last lines it prints say where the installer is. To change the icon, edit `s
 
 Run the Rust tests with `cargo test` inside `src-tauri`. They only use fake saves in a temp folder.
 
-To try the app itself on fake saves, set `SAVESHIP_DATA_DIR` to an empty folder before `npm.cmd run tauri dev`. Put a `ludusavi/config.yaml` in it with `manifest: { enable: false }` and your fake games under `customGames`. The default backup folder is then made in `fake-documents`, next to that folder, instead of your real Documents.
+To try the app itself on fake saves, set `SAVESHIP_DATA_DIR` to an empty folder before `npm.cmd run tauri dev`. Put a `ludusavi/config.yaml` in it with `manifest: { enable: false }` and your fake games under `customGames`. The default backup folder is then made in `fake-documents`, next to that folder, instead of your real Documents. `fake-emulators` and `fake-games` next to it stand for the folders of Steam emulators and for `Games`.
 
 Don't run a development build and the installed app on your real saves at the same time. They share the same settings.
 

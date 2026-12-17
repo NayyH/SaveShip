@@ -1,0 +1,17 @@
+{
+  "about": "Folders where Steam emulators keep saves, each with a folder per game named after its Steam App ID. Not every one of these is confirmed. <winPublicDocuments>, <winAppData>, <winLocalAppData>, <winDocuments> and <winProgramData> are the real Windows folders. With groups, the folders in it are named after the group that made the copy, such as RUNE or CODEX, and that name is the label.",
+  "folders": [
+    { "path": "<winPublicDocuments>/Steam", "label": "Steam emulator", "groups": true },
+    { "path": "<winPublicDocuments>/EMPRESS", "label": "EMPRESS" },
+    { "path": "<winPublicDocuments>/OnlineFix", "label": "OnlineFix" },
+    { "path": "<winAppData>/Steam", "label": "Steam emulator", "groups": true },
+    { "path": "<winAppData>/Goldberg SteamEmu Saves", "label": "Goldberg" },
+    { "path": "<winAppData>/GSE Saves", "label": "GSE" },
+    { "path": "<winAppData>/EMPRESS", "label": "EMPRESS" },
+    { "path": "<winAppData>/SmartSteamEmu", "label": "SmartSteamEmu" },
+    { "path": "<winLocalAppData>/SKIDROW", "label": "SKIDROW" },
+    { "path": "<winDocuments>/SKIDROW", "label": "SKIDROW" },
+    { "path": "<winDocuments>/CPY_SAVES", "label": "CPY" },
+    { "path": "<winProgramData>/Steam", "label": "Steam emulator", "groups": true }
+  ]
+}

@@ -87,6 +87,10 @@ impl Ludusavi {
         for name in self.custom_games()?.keys() {
             games.remove(name);
         }
+        // Nor saves from a copy that isn't from Steam.
+        for name in self.emulator_games().into_keys() {
+            games.remove(&name);
+        }
         Ok(games.into_keys().collect())
     }
 }

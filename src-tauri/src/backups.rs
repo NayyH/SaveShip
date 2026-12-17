@@ -170,6 +170,8 @@ impl Ludusavi {
             self.edit_backup(game, id, &["--lock"])?;
         }
         let result = self.back_up_then_restore(source, game, id);
+        // The files it just wrote shouldn't count as the game saving.
+        self.note_own_changes();
         if must_lock {
             // If this fails the backup just stays locked, which is harmless.
             let _ = self.edit_backup(game, id, &["--unlock"]);
@@ -256,6 +258,11 @@ impl Ludusavi {
     /// Moves all backups of one game to the Recycle Bin. Its current save stays as it is.
     pub fn remove_backups(&self, game: &str) -> Result<(), String> {
         let _busy = self.one_at_a_time();
+        self.recycle_backups(game)
+    }
+
+    /// The same. Only call this while holding `one_at_a_time`.
+    pub fn recycle_backups(&self, game: &str) -> Result<(), String> {
         let own_folder = self.backup_folder()?;
         let (folder, _) = self.backups_of(&own_folder, game)?;
         // Every game has its own folder in there. Never remove anything else.

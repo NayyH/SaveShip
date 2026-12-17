@@ -175,6 +175,55 @@ impl Ludusavi {
         }
     }
 
+    /// Takes a game that was added by hand out of SaveShip. Its backups go to the Recycle
+    /// Bin. Its saves stay where they are.
+    pub fn remove_game(&self, name: &str) -> Result<(), String> {
+        let _busy = self.one_at_a_time();
+        let listed = self.listed_names()?;
+        if listed.contains(name) || !self.custom_games()?.contains_key(name) {
+            return Err(format!(
+                "{name} wasn't added by hand, so it can't be removed."
+            ));
+        }
+        // Ludusavi only finds the backups of a game it knows, so these go first. If the
+        // backup folder can't be read, stop: the game would come back with its backups.
+        if self.all_backups()?.contains_key(name) {
+            self.recycle_backups(name)?;
+        }
+        self.save_custom_game(name, None)?;
+        self.forget_scanned(name)?;
+        self.edit_settings(|settings| {
+            settings.programs.remove(name);
+            settings.excluded_games.remove(name);
+        })
+    }
+
+    /// The names in Ludusavi's own game lists, without the games in the config file.
+    pub fn listed_names(&self) -> Result<BTreeSet<String>, String> {
+        if self.game_list_modified() == 0 {
+            return Ok(BTreeSet::new()); // There is no game list yet, or it is turned off.
+        }
+        self.until_the_list_changes("listed-names.json", || {
+            // Ludusavi always mixes the games from the config file into its list. So read
+            // the list as an extra list, with a config file of its own that has none.
+            let list = self.config_dir().join("manifest.yaml");
+            let list = list.to_string_lossy().replace('\\', "/");
+            let mut config = self.read_config()?;
+            config["customGames"] = json!([]);
+            config["manifest"] = json!({
+                "enable": false,
+                "secondary": [{ "path": list, "enable": true }],
+            });
+            let reader = self.with_data_dir(self.data_dir.join("check-list"));
+            fs::create_dir_all(reader.config_dir()).map_err(|e| e.to_string())?;
+            reader.write_config(&config)?;
+            let json = reader.run_json(&["--no-manifest-update", "manifest", "show", "--api"])?;
+            let names: BTreeMap<String, IgnoredAny> = serde_json::from_str(&json)
+                .map_err(|e| format!("Could not read Ludusavi's game list: {e}"))?;
+            Ok(names.into_keys().collect())
+        })
+    }
+
     /// Games that were added or changed by hand, and their locations in the config file.
     pub fn custom_games(&self) -> Result<BTreeMap<String, Vec<String>>, String> {
         let config = self.read_config()?;
@@ -238,12 +287,12 @@ impl Ludusavi {
         Ok(found.map(Option::unwrap_or_default).collect())
     }
 
-    fn read_config(&self) -> Result<Value, String> {
+    pub fn read_config(&self) -> Result<Value, String> {
         let json = self.run_json(&["config", "show", "--api"])?;
         serde_json::from_str(&json).map_err(|e| format!("Could not read the configuration: {e}"))
     }
 
-    fn write_config(&self, config: &Value) -> Result<(), String> {
+    pub fn write_config(&self, config: &Value) -> Result<(), String> {
         // The file is named .yaml, but every JSON document is also valid YAML.
         let text = serde_json::to_string_pretty(config).map_err(|e| e.to_string())?;
         write_safely(&self.config_dir().join("config.yaml"), &text)

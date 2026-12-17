@@ -1,9 +1,9 @@
 import { useEffect, useState, type ReactNode } from "react";
-import { getSaveLocations, type Backup, type Game } from "./api";
+import { getLastChanged, getSaveLocations, type Backup, type Game } from "./api";
 import { Dialog } from "./Dialog";
 import { hasSaves, isLeftOut } from "./filters";
 import { formatBytes, formatDate } from "./format";
-import { Poster } from "./GameCard";
+import { Poster, Sources } from "./GameCard";
 
 interface Props {
   game: Game;
@@ -19,6 +19,10 @@ interface Props {
   onRestoreFromFolder: () => void;
   onEditLocations: () => void;
   onToggleExcluded: () => void;
+  /** Only for games added by hand. */
+  onRemove?: () => void;
+  onRename: () => void;
+  onOpenFolder: (path: string) => void;
   onChooseProgram: () => void;
   onForgetProgram: () => void;
   onChoosePoster: () => void;
@@ -33,6 +37,19 @@ export function GameDetails(props: Props) {
   const program = game.program ?? game.foundProgram;
   /** Places where SaveShip also looks, but that have no saves in them. */
   const [emptyLocations, setEmptyLocations] = useState<string[]>([]);
+  /** When anything in each of `game.saveFolders` last changed. */
+  const [changed, setChanged] = useState<(Date | null)[]>([]);
+
+  useEffect(() => {
+    let current = true;
+    getLastChanged(game.saveFolders).then(
+      (times) => current && setChanged(times),
+      (reason) => console.error("Reading when the saves changed failed:", reason),
+    );
+    return () => {
+      current = false;
+    };
+  }, [game]);
 
   // `game` is a new object each time the library is updated, so this stays up to date.
   useEffect(() => {
@@ -69,8 +86,14 @@ export function GameDetails(props: Props) {
         <div>
           <h2>{game.name}</h2>
           <p className="muted">
-            {hasSaves(game) ? formatBytes(game.saveBytes) : "No saves found on this PC"}
+            {hasSaves(game) ? formatBytes(game.saveBytes) : "No saves found on this PC"}{" "}
+            <Sources game={game} />
           </p>
+          {game.noSavesConfirmed && (
+            <p className="unconfirmed">
+              No save files confirmed. Only achievement, stats or play time files were found.
+            </p>
+          )}
           <div className="actions">
             <button className="primary" onClick={props.onBackUp} disabled={busy !== null}>
               Back up now
@@ -82,6 +105,16 @@ export function GameDetails(props: Props) {
             >
               Restore
             </button>
+            {game.canRename && (
+              <button onClick={props.onRename} disabled={busy !== null}>
+                Rename
+              </button>
+            )}
+            {props.onRemove && (
+              <button onClick={props.onRemove} disabled={busy !== null}>
+                Remove game
+              </button>
+            )}
           </div>
           {busy ? (
             <p className="muted" role="status">
@@ -112,9 +145,17 @@ export function GameDetails(props: Props) {
           <h3>Save locations</h3>
           {game.saveFolders.length + emptyLocations.length > 0 && (
             <ul className="rows">
-              {game.saveFolders.map((folder) => (
+              {game.saveFolders.map((folder, index) => (
                 <li key={folder}>
-                  <span className="grow selectable">{folder}</span>
+                  <span className="grow selectable">
+                    {folder}
+                    {changed[index] && (
+                      <small className="muted">Changed {formatDate(changed[index])}</small>
+                    )}
+                  </span>
+                  {!folder.startsWith("HKEY_") && (
+                    <button onClick={() => props.onOpenFolder(folder)}>Open folder</button>
+                  )}
                 </li>
               ))}
               {emptyLocations.map((location) => (

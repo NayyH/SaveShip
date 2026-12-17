@@ -1,7 +1,9 @@
 import { useEffect, useState, type FormEvent } from "react";
 import {
   getSettings,
+  pickFolder,
   saveSettings,
+  setEmulatorFolders,
   setStartWithWindows,
   type Platform,
   type Settings,
@@ -27,6 +29,8 @@ interface Props {
   onKeyChanged: () => void;
   /** Called after a change that the library shows too. */
   onCloudChanged: () => void;
+  /** Called after an emulator folder was added or removed, so the library can be rescanned. */
+  onEmulatorFoldersChanged: () => void;
   onShowAbout: () => void;
   onClose: () => void;
 }
@@ -34,7 +38,7 @@ interface Props {
 /** Every change is saved right away, except the API key, which is checked first. */
 export function SettingsDialog(props: Props) {
   const { onChooseFolder, canExport, onExport } = props;
-  const { onKeyChanged, onCloudChanged, onShowAbout, onClose } = props;
+  const { onKeyChanged, onCloudChanged, onEmulatorFoldersChanged, onShowAbout, onClose } = props;
   const [settings, setSettings] = useState<Settings | null>(null);
   const [key, setKey] = useState("");
   const [keyStatus, setKeyStatus] = useState<string | null>(null);
@@ -89,6 +93,15 @@ export function SettingsDialog(props: Props) {
 
   async function changeCloud(part: Partial<Settings>) {
     if (await change(part)) onCloudChanged();
+  }
+
+  async function changeEmulatorFolders(folders: string[]) {
+    if (await apply(() => setEmulatorFolders(folders))) onEmulatorFoldersChanged();
+  }
+
+  async function addEmulatorFolder() {
+    const folder = await pickFolder("Choose a folder where an emulator keeps saves");
+    if (folder && settings) await changeEmulatorFolders([...settings.emulatorFolders, folder]);
   }
 
   // Keep showing a number that was set in the file by hand.
@@ -153,6 +166,28 @@ export function SettingsDialog(props: Props) {
             {label}
           </label>
         ))}
+      </div>
+
+      <h3>Emulator save folders</h3>
+      {settings.emulatorFolders.map((folder) => (
+        <div key={folder} className="setting">
+          <span className="grow selectable">{folder}</span>
+          <button
+            disabled={saving}
+            onClick={() => {
+              const left = settings.emulatorFolders.filter((other) => other !== folder);
+              void changeEmulatorFolders(left);
+            }}
+          >
+            Remove
+          </button>
+        </div>
+      ))}
+      <div className="setting">
+        <span className="grow">Add a folder where an emulator keeps saves</span>
+        <button disabled={saving} onClick={() => void addEmulatorFolder()}>
+          Add folder
+        </button>
       </div>
 
       <h3>Automatic backups</h3>

@@ -29,7 +29,7 @@ export function formatBackupStatus(game: Game, backupsKnown: boolean, detailed =
 const dateTime = new Intl.DateTimeFormat(undefined, { dateStyle: "medium", timeStyle: "short" });
 const relative = new Intl.RelativeTimeFormat("en", { numeric: "auto" });
 
-export function formatDate(when: string): string {
+export function formatDate(when: string | Date): string {
   return dateTime.format(new Date(when));
 }
 

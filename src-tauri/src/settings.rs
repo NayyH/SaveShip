@@ -34,6 +34,8 @@ pub struct Settings {
     pub programs: BTreeMap<String, PathBuf>,
     /// Games the user doesn't want to back up.
     pub excluded_games: BTreeSet<String>,
+    /// Folders the user added where emulators keep saves. See `unlisted_saves.rs`.
+    pub emulator_folders: Vec<PathBuf>,
 }
 
 impl Default for Settings {
@@ -49,6 +51,7 @@ impl Default for Settings {
             steamgriddb_key: String::new(),
             programs: BTreeMap::new(),
             excluded_games: BTreeSet::new(),
+            emulator_folders: Vec::new(),
         }
     }
 }
@@ -73,14 +76,15 @@ impl Ludusavi {
         self.save_data(FILE, &settings)
     }
 
-    /// Saves what the settings screen shows. The backup folder, the programs and the
-    /// excluded games are changed elsewhere, so they stay as they are here.
+    /// Saves what the settings screen shows. The backup folder, the programs, the excluded
+    /// games and the emulator folders are changed elsewhere, so they stay as they are here.
     pub fn save_preferences(&self, new: Settings) -> Result<(), String> {
         self.edit_settings(|settings| {
             *settings = Settings {
                 backup_folder: settings.backup_folder.take(),
                 programs: std::mem::take(&mut settings.programs),
                 excluded_games: std::mem::take(&mut settings.excluded_games),
+                emulator_folders: std::mem::take(&mut settings.emulator_folders),
                 // Ludusavi accepts up to 255.
                 keep_backups: new.keep_backups.clamp(2, 255),
                 steamgriddb_key: new.steamgriddb_key.trim().to_string(),

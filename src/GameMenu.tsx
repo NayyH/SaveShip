@@ -7,6 +7,8 @@ export interface GameActions {
   onRestore: () => void;
   /** Excludes the game, or includes it again. */
   onToggleExcluded: () => void;
+  /** Only for games added by hand. */
+  onRemove?: () => void;
 }
 
 interface Props extends GameActions {
@@ -89,6 +91,7 @@ export function GameMenu({ game, x, y, busy, onClose, ...actions }: Props) {
         game.excluded ? "Include In Backups" : "Exclude From Backups",
         actions.onToggleExcluded,
       )}
+      {actions.onRemove && item("Remove Game", actions.onRemove)}
     </div>
   );
 }

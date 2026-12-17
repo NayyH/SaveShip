@@ -67,7 +67,7 @@ pub fn to_user(location: &str) -> String {
 
 /// Ludusavi treats `[` and `]` as wildcards, so real brackets have to be escaped.
 /// Without this, a folder like `[Demo] Saves` would silently match nothing.
-fn escape(path: &Path) -> String {
+pub fn escape(path: &Path) -> String {
     let mut location = String::new();
     for char in path.to_string_lossy().replace('\\', "/").chars() {
         match char {

@@ -31,6 +31,14 @@ export interface Game {
   program: string | null;
   /** The program SaveShip found by itself, or null. */
   foundProgram: string | null;
+  /** Added by hand and not in Ludusavi's game list, so it can be removed again. */
+  addedByHand: boolean;
+  /** The emulators its saves came from, such as "RUNE". Empty for other games. */
+  sources: string[];
+  /** Found in an emulator folder, but only achievements, stats or play time. */
+  noSavesConfirmed: boolean;
+  /** SaveShip named it and it has no backups yet, so the name can still change. */
+  canRename: boolean;
 }
 
 export interface Backup {
@@ -104,6 +112,8 @@ export interface Settings {
   cloudPlatforms: Record<Platform, boolean>;
   steamgriddbKey: string;
   startWithWindows: boolean;
+  /** Folders the user added where Steam emulators keep saves. */
+  emulatorFolders: string[];
 }
 
 export type Platform = "epic" | "gog" | "origin" | "steam" | "uplay";
@@ -136,6 +146,28 @@ export const lookInFolder = (folder: string, name?: string) =>
 
 export const addGame = (name: string, locations: string[]) =>
   invoke<void>("add_game", { name, locations });
+
+/** Takes out a game that was added by hand. Its backups go to the Recycle Bin. */
+export const removeGame = (name: string) => invoke<void>("remove_game", { name });
+
+/** Only while `canRename` is true. */
+export const renameGame = (old: string, name: string) =>
+  invoke<void>("rename_game", { old, new: name });
+
+export const setEmulatorFolders = (folders: string[]) =>
+  invoke<void>("set_emulator_folders", { folders });
+
+/** When anything in each folder last changed, or null. */
+export async function getLastChanged(folders: string[]): Promise<(Date | null)[]> {
+  const times = await invoke<(number | null)[]>("last_changed", { folders });
+  return times.map((time) => (time === null ? null : new Date(time)));
+}
+
+/** Shows a folder in File Explorer. */
+export const openFolder = (path: string) => invoke<void>("open_folder", { path });
+
+/** Runs `handle` when games were found in the background. Returns a way to stop. */
+export const onLibraryChanged = (handle: () => void) => listen("library-changed", handle);
 
 /** Every place SaveShip looks for a game's saves. */
 export const getSaveLocations = (name: string) =>
