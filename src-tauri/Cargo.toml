@@ -1,6 +1,6 @@
 [package]
 name = "saveship"
-version = "1.10.0"
+version = "1.0.0"
 description = "Backs up PC game saves and shows them as a poster library"
 publish = false
 edition = "2024"
