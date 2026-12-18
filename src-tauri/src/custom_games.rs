@@ -8,6 +8,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::path::{Path, PathBuf};
+use std::time::SystemTime;
 
 use serde::de::IgnoredAny;
 use serde::{Deserialize, Serialize};
@@ -50,22 +51,22 @@ impl Known {
 }
 
 /// A game in Ludusavi's game list, with the custom games already worked into it.
-#[derive(Deserialize, Default)]
+#[derive(Deserialize, Default, Clone)]
 #[serde(default, rename_all = "camelCase")]
-struct ListedPaths {
+pub struct ListedPaths {
     files: BTreeMap<String, ListedPath>,
     registry: BTreeMap<String, ListedPath>,
     install_dir: BTreeMap<String, IgnoredAny>,
 }
 
-#[derive(Deserialize, Default)]
+#[derive(Deserialize, Default, Clone)]
 #[serde(default)]
 struct ListedPath {
     /// It applies if any of these is true, or if there are none.
     when: Vec<Condition>,
 }
 
-#[derive(Deserialize)]
+#[derive(Deserialize, Clone)]
 struct Condition {
     os: Option<String>,
 }
@@ -77,9 +78,20 @@ impl ListedPath {
     }
 }
 
+/// What one game's entry in the game lists comes from: its name, the config file, and when
+/// each game list file last changed. If none of it changed, neither did the entry.
+pub type ListsKey = (String, Option<Vec<u8>>, Vec<Option<(SystemTime, u64)>>);
+
+// The functions that change save locations only hold `editing_config`, not
+// `one_at_a_time`, so they never wait for a scan or a backup. Even a restore that is
+// running is safe: its last check before it writes anything doesn't depend on the
+// locations. Ludusavi reads the config once when it starts, and it is always replaced in
+// one step, so a scan or backup sees either the old or the new one. The game is scanned
+// again afterwards with `rescan`.
 impl Ludusavi {
     pub fn save_locations(&self, name: &str) -> Result<SaveLocations, String> {
-        let _busy = self.one_at_a_time();
+        // Also keeps the folder `look_in` uses to itself.
+        let _config = self.editing_config();
         let known = self.known_locations(name)?;
         let all = known.all();
         let found = self.look_in(name, &all, &known.install_folders)?;
@@ -95,7 +107,7 @@ impl Ludusavi {
 
     /// Adds save locations to a game, or adds a new game.
     pub fn add_game(&self, name: &str, locations: &[String]) -> Result<(), String> {
-        let _busy = self.one_at_a_time();
+        let _config = self.editing_config();
         let name = name.trim();
         if name.is_empty() {
             return Err("Enter the game's name.".into());
@@ -111,15 +123,22 @@ impl Ludusavi {
 
     /// Replaces the whole list of save locations. Saves and backups stay where they are.
     pub fn set_save_locations(&self, name: &str, locations: &[String]) -> Result<(), String> {
-        let _busy = self.one_at_a_time();
+        let _config = self.editing_config();
         let known = self.known_locations(name)?;
         self.change_locations(name, &known, tidy_up(locations))
     }
 
     /// Goes back to the locations in Ludusavi's game list.
     pub fn reset_save_locations(&self, name: &str) -> Result<(), String> {
-        let _busy = self.one_at_a_time();
+        let _config = self.editing_config();
         self.save_custom_game(name, None)
+    }
+
+    /// Looks at one game's saves again, after its locations changed. This waits for a scan
+    /// or a backup that is running, so the window calls it in the background.
+    pub fn rescan(&self, name: &str) -> Result<(), String> {
+        let _busy = self.one_at_a_time();
+        self.rescan_game(name)
     }
 
     fn change_locations(&self, name: &str, known: &Known, all: Vec<String>) -> Result<(), String> {
@@ -159,20 +178,15 @@ impl Ludusavi {
     }
 
     /// Replaces the game's entry in the config file, or removes it.
+    /// Only call this while holding `editing_config`.
     fn save_custom_game(&self, name: &str, entry: Option<Value>) -> Result<(), String> {
-        let removed = entry.is_none();
         let mut config = self.read_config()?;
         let games = config["customGames"]
             .as_array_mut()
             .ok_or("Could not read the list of added games.")?;
         games.retain(|game| game["name"] != name);
         games.extend(entry);
-        self.write_config(&config)?;
-        match self.rescan_game(name) {
-            // Ludusavi reports an error for a game it no longer knows. That is expected here.
-            Err(_) if removed => Ok(()),
-            result => result,
-        }
+        self.write_config(&config)
     }
 
     /// Takes a game that was added by hand out of SaveShip. Its backups go to the Recycle
@@ -190,7 +204,11 @@ impl Ludusavi {
         if self.all_backups()?.contains_key(name) {
             self.recycle_backups(name)?;
         }
-        self.save_custom_game(name, None)?;
+        {
+            // The braces let go of the lock right after.
+            let _config = self.editing_config();
+            self.save_custom_game(name, None)?;
+        }
         self.forget_scanned(name)?;
         self.edit_settings(|settings| {
             settings.programs.remove(name);
@@ -240,10 +258,7 @@ impl Ludusavi {
         let custom = entry.map(custom_locations).unwrap_or_default();
         let overridden = entry.is_some_and(|game| game["integration"] == "override");
 
-        let json = self.run_json(&["--no-manifest-update", "manifest", "show", "--api"])?;
-        let mut list: BTreeMap<String, ListedPaths> = serde_json::from_str(&json)
-            .map_err(|e| format!("Could not read Ludusavi's game list: {e}"))?;
-        let game = list.remove(name).unwrap_or_default();
+        let game = self.listed_paths(name)?;
         let listed = game.files.into_iter().chain(game.registry);
         Ok(Known {
             listed: listed
@@ -287,9 +302,48 @@ impl Ludusavi {
         Ok(found.map(Option::unwrap_or_default).collect())
     }
 
+    /// One game as Ludusavi's game lists and the config file describe it together. Reading
+    /// the lists takes about a second, so the answer is kept until one of them changes.
+    fn listed_paths(&self, name: &str) -> Result<ListedPaths, String> {
+        let key = || {
+            let config = self.config_file();
+            // The config file says which other game lists Ludusavi reads.
+            let secondary = self
+                .read_config()
+                .map(|config| config["manifest"]["secondary"].clone());
+            let others = secondary.ok().and_then(|lists| lists.as_array().cloned());
+            let others = others.unwrap_or_default().into_iter();
+            let paths = others.filter_map(|list| list["path"].as_str().map(PathBuf::from));
+            let lists = [self.config_dir().join("manifest.yaml")]
+                .into_iter()
+                .chain(paths);
+            let changed: Vec<_> = lists.map(|list| file_version(&list)).collect();
+            (name.to_string(), config, changed)
+        };
+        self.listed_cache.get(key, || {
+            let json = self.run_json(&["--no-manifest-update", "manifest", "show", "--api"])?;
+            let mut list: BTreeMap<String, ListedPaths> = serde_json::from_str(&json)
+                .map_err(|e| format!("Could not read Ludusavi's game list: {e}"))?;
+            Ok(list.remove(name).unwrap_or_default())
+        })
+    }
+
+    /// What Ludusavi makes of its config file. Starting Ludusavi takes a moment, so the
+    /// answer is kept until the file's contents change.
     pub fn read_config(&self) -> Result<Value, String> {
-        let json = self.run_json(&["config", "show", "--api"])?;
-        serde_json::from_str(&json).map_err(|e| format!("Could not read the configuration: {e}"))
+        self.config_cache.get(
+            || self.config_file(),
+            || {
+                let json = self.run_json(&["config", "show", "--api"])?;
+                serde_json::from_str(&json)
+                    .map_err(|e| format!("Could not read the configuration: {e}"))
+            },
+        )
+    }
+
+    /// The config file's contents, or `None` if there is none yet. It is small.
+    fn config_file(&self) -> Option<Vec<u8>> {
+        fs::read(self.config_dir().join("config.yaml")).ok()
     }
 
     pub fn write_config(&self, config: &Value) -> Result<(), String> {
@@ -322,6 +376,12 @@ fn custom_locations(game: &Value) -> Vec<String> {
     let list = |field: &str| game[field].as_array().into_iter().flatten();
     let all = list("files").chain(list("registry"));
     all.filter_map(Value::as_str).map(String::from).collect()
+}
+
+/// When a file was last changed, and its size. `None` if it isn't there.
+fn file_version(path: &Path) -> Option<(SystemTime, u64)> {
+    let meta = fs::metadata(path).ok()?;
+    Some((meta.modified().ok()?, meta.len()))
 }
 
 /// Puts what the user entered in Ludusavi's format, without blanks and repeats.

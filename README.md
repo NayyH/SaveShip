@@ -51,6 +51,7 @@ The last lines it prints say where the installer is. To change the icon, edit `s
 
 - `src/`: the React interface
 - `src-tauri/src/ludusavi.rs`: runs Ludusavi and reads its JSON
+- `src-tauri/src/remembered.rs`: keeps a slow answer from Ludusavi until what it came from changes
 - `src-tauri/src/library.rs`: scans, and builds the list the grid shows
 - `src-tauri/src/backups.rs`: backs up, and restores safely
 - `src-tauri/src/recycle_bin.rs`: moves backups to the Recycle Bin
@@ -72,7 +73,7 @@ The last lines it prints say where the installer is. To change the icon, edit `s
 - `src-tauri/src/posters.rs`: downloads and caches posters
 - `src-tauri/src/lib.rs`: connects all of this to React
 
-Run the Rust tests with `cargo test` inside `src-tauri`. They only use fake saves in a temp folder.
+Run the Rust tests with `cargo test` inside `src-tauri`. They only use fake saves in a temp folder. `npm.cmd test` tests the queue that saves Exclude and Include (`src/exclusions.ts`).
 
 To try the app itself on fake saves, set `SAVESHIP_DATA_DIR` to an empty folder before `npm.cmd run tauri dev`. Put a `ludusavi/config.yaml` in it with `manifest: { enable: false }` and your fake games under `customGames`. The default backup folder is then made in `fake-documents`, next to that folder, instead of your real Documents. `fake-emulators` and `fake-games` next to it stand for the folders of Steam emulators and for `Games`.
 

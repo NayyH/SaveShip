@@ -124,10 +124,11 @@ impl FakePc {
         self.ludusavi.save_preferences(settings).unwrap();
     }
 
-    /// Adds a save folder to a game.
+    /// Adds a save folder to a game, and looks at its saves again, as the window does.
     fn add(&self, game: &str, folder: &Path) -> Result<(), String> {
         let folder = folder.to_string_lossy().into_owned();
-        self.ludusavi.add_game(game, &[folder])
+        self.ludusavi.add_game(game, &[folder])?;
+        self.ludusavi.rescan(game)
     }
 
     /// Takes away all save locations of the test game, so Ludusavi doesn't know it anymore.
@@ -692,6 +693,8 @@ fn save_locations_can_be_added_changed_and_reset() {
 
     // One of Ludusavi's own is left out, so only the other one is used from now on.
     set(&[&extra_text]).unwrap();
+    // The window does this in the background after saving.
+    pc.ludusavi.rescan(CLOUD_GAME).unwrap();
     assert_eq!(pc.locations(CLOUD_GAME), [(extra_text.clone(), true)]);
     assert_eq!(pc.game(CLOUD_GAME).save_bytes, 5);
     assert!(set(&[]).unwrap_err().contains("at least one"));
@@ -709,10 +712,49 @@ fn save_locations_can_be_added_changed_and_reset() {
     assert_eq!(pc.locations(CLOUD_GAME), expected, "nothing changed");
 
     pc.ludusavi.reset_save_locations(CLOUD_GAME).unwrap();
+    pc.ludusavi.rescan(CLOUD_GAME).unwrap();
     assert_eq!(pc.locations(CLOUD_GAME), [(listed, true)]);
     assert_eq!(pc.game(CLOUD_GAME).save_bytes, 7);
     assert_eq!(pc.game(CLOUD_GAME).backups.len(), 1, "backups stay");
     assert_eq!(pc.read_cloud_save(), "cloud 1");
+}
+
+/// Changing save locations doesn't wait for a scan or a backup that is running.
+#[test]
+fn save_locations_change_while_a_scan_runs() {
+    let pc = FakePc::new("locations-while-busy");
+    let other = pc.folder.join("other saves");
+    fs::create_dir_all(&other).unwrap();
+    let both = [pc.saves.clone(), other].map(|path| path.to_string_lossy().into_owned());
+    let (done, finished) = std::sync::mpsc::channel();
+    // `scope` lets the other thread borrow `pc`, and waits for it at the end.
+    std::thread::scope(|scope| {
+        let _scan = pc.ludusavi.one_at_a_time();
+        scope.spawn(|| {
+            pc.ludusavi.save_locations(GAME).unwrap();
+            pc.ludusavi.set_save_locations(GAME, &both).unwrap();
+            done.send(()).unwrap();
+        });
+        let waited = finished.recv_timeout(std::time::Duration::from_secs(60));
+        assert!(waited.is_ok(), "it waited for the scan");
+    });
+    pc.ludusavi.rescan(GAME).unwrap();
+    assert_eq!(pc.locations(GAME).len(), 2);
+}
+
+/// The config is kept between reads, but a change to the file is always seen.
+#[test]
+fn config_changed_by_hand_is_seen() {
+    let pc = FakePc::new("config-by-hand");
+    let before = pc.ludusavi.read_config().unwrap();
+    assert_eq!(before["customGames"].as_array().unwrap().len(), 1);
+    let mut changed = before.clone();
+    changed["customGames"] = serde_json::json!([]);
+    let file = pc.folder.join("data").join("ludusavi").join("config.yaml");
+    fs::write(file, changed.to_string()).unwrap();
+    let after = pc.ludusavi.read_config().unwrap();
+    assert!(after["customGames"].as_array().unwrap().is_empty());
+    assert!(pc.locations(GAME).is_empty());
 }
 
 /// The old backup has files that the changed list no longer covers.

@@ -12,6 +12,8 @@ interface Props {
   showPoster: boolean;
   /** What is happening right now, such as "Backing up…", or null. */
   busy: string | null;
+  /** Work in the background. Unlike `busy`, nothing has to wait for it. */
+  working: string | null;
   /** The result of the last action, shown inside the dialog. */
   notice: ReactNode;
   onBackUp: () => void;
@@ -68,7 +70,7 @@ export function GameDetails(props: Props) {
   }, [game]);
 
   return (
-    <Dialog className="details" label={game.name} onClose={props.onClose}>
+    <Dialog className="details" label={game.name} onClose={props.onClose} easyClose>
       <div className={props.showPoster ? "layout" : undefined}>
         {props.showPoster && (
           <div className="poster-side">
@@ -116,9 +118,9 @@ export function GameDetails(props: Props) {
               </button>
             )}
           </div>
-          {busy ? (
+          {busy || (!notice && props.working) ? (
             <p className="muted" role="status">
-              {busy}
+              {busy ?? props.working}
             </p>
           ) : (
             notice
@@ -128,7 +130,6 @@ export function GameDetails(props: Props) {
             <input
               type="checkbox"
               checked={game.excluded}
-              disabled={busy !== null}
               onChange={props.onToggleExcluded}
             />
             Exclude this game

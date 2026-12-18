@@ -11,6 +11,7 @@ mod ludusavi;
 mod other_folders;
 mod posters;
 mod recycle_bin;
+mod remembered;
 mod running_games;
 mod running_programs;
 #[cfg(test)]
@@ -21,6 +22,7 @@ mod taskbar_icon;
 mod tray;
 mod unlisted_saves;
 
+use std::collections::BTreeMap;
 use std::path::PathBuf;
 
 use backups::{BackupReport, RestoreReport};
@@ -175,9 +177,16 @@ fn reset_save_locations(state: State<'_, AppState>, name: String) -> Result<(), 
     state.ludusavi.reset_save_locations(&name)
 }
 
+/// Looks at one game's saves again. Can take a while if a scan or a backup is running.
 #[tauri::command(async)]
-fn set_excluded(state: State<'_, AppState>, name: String, excluded: bool) -> Result<(), String> {
-    state.ludusavi.set_excluded(&name, excluded)
+fn rescan_game(state: State<'_, AppState>, name: String) -> Result<(), String> {
+    state.ludusavi.rescan(&name)
+}
+
+/// Excludes or includes several games at once. `true` means excluded.
+#[tauri::command(async)]
+fn set_excluded(state: State<'_, AppState>, changes: BTreeMap<String, bool>) -> Result<(), String> {
+    state.ludusavi.set_excluded_games(&changes)
 }
 
 #[tauri::command(async)]
@@ -386,6 +395,7 @@ pub fn run() {
             get_save_locations,
             set_save_locations,
             reset_save_locations,
+            rescan_game,
             set_program,
             set_excluded,
             remove_backups,

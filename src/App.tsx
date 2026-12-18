@@ -1,9 +1,10 @@
-import { useCallback, useEffect, useRef, useState, type MouseEvent } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState, type MouseEvent } from "react";
 import { About } from "./About";
 import { AddGame } from "./AddGame";
 import * as api from "./api";
 import type { Backup, FolderContents, FoundBackup, Game, Library } from "./api";
 import { ConfirmDialog } from "./ConfirmDialog";
+import { ExclusionQueue } from "./exclusions";
 import { hasSaves, isLeftOut, searchAndSort, SORT_LABELS, type Sort } from "./filters";
 import { countGames, formatBytes, formatDate } from "./format";
 import { GameCard, GameRow } from "./GameCard";
@@ -53,6 +54,8 @@ export default function App() {
   const [library, setLibrary] = useState<Library | null>(null);
   const [scanning, setScanning] = useState(true);
   const [busy, setBusy] = useState<string | null>(null);
+  /** Work that runs while the window stays usable, newest last. */
+  const [working, setWorking] = useState<string[]>([]);
   /** Shows the green bar during a backup or a restore. */
   const [progress, setProgress] = useState<Progress | null>(null);
   const [notice, setNotice] = useState<Notice | null>(null);
@@ -84,7 +87,30 @@ export default function App() {
   const [showSettings, setShowSettings] = useState(false);
   const [showAbout, setShowAbout] = useState(false);
 
-  const games = library?.games ?? NO_GAMES;
+  // Exclude and Include show at once, and are saved in the background. See exclusions.ts.
+  const [exclusionChanges, setExclusionChanges] = useState(0);
+  const queue = useRef<ExclusionQueue | null>(null);
+  queue.current ??= new ExclusionQueue(
+    api.setExcluded,
+    () => setExclusionChanges((count) => count + 1),
+    (names, reason) =>
+      setNotice({ error: true, text: `Couldn't save the change to ${names.join(", ")}. ${reason}` }),
+  );
+  const exclusions = queue.current;
+
+  const games = useMemo(() => {
+    const fromLibrary = library?.games ?? NO_GAMES;
+    return fromLibrary.map((game) => {
+      const excluded = exclusions.isExcluded(game.name, game.excluded);
+      return excluded === game.excluded ? game : { ...game, excluded };
+    });
+    // `exclusionChanges` isn't read, but a change to it means the queue changed.
+  }, [library, exclusions, exclusionChanges]);
+
+  useEffect(() => {
+    if (library) exclusions.settle(library.games);
+  }, [library, exclusions]);
+
   const listView = view === "list";
   // The list is text only, so it doesn't look for posters either.
   const { posters, reload: reloadPoster, retryMissing } = usePosters(listView ? NO_GAMES : games);
@@ -168,6 +194,22 @@ export default function App() {
     } finally {
       setBusy(null);
       setProgress(null);
+    }
+  }
+
+  /** Runs work in the background. Says what is going on, but nothing has to wait for it. */
+  async function inBackground(label: string, work: () => Promise<Notice | null>) {
+    setWorking((labels) => [...labels, label]);
+    try {
+      const result = await work();
+      if (result) setNotice(result);
+    } catch (reason) {
+      setNotice({ error: true, text: String(reason) });
+    } finally {
+      setWorking((labels) => {
+        const index = labels.indexOf(label);
+        return index < 0 ? labels : [...labels.slice(0, index), ...labels.slice(index + 1)];
+      });
     }
   }
 
@@ -304,8 +346,10 @@ export default function App() {
     void findPrograms();
   }
 
+  /** The new locations are saved already. This looks for saves in them, in the background. */
   const locationsSaved = (name: string, done: string) =>
-    perform("Looking for saves…", async () => {
+    inBackground(`Looking for saves of ${name}…`, async () => {
+      await api.rescanGame(name);
       const game = (await refresh()).games.find((game) => game.name === name);
       return {
         text:
@@ -339,43 +383,52 @@ export default function App() {
     });
   }
 
-  const include = (name: string) =>
-    perform("Saving…", async () => {
-      await api.setExcluded(name, false);
-      return { text: `${name} will be backed up again.` };
-    });
+  /** Backs up a game again. Shows at once, and is saved in the background. */
+  function include(name: string) {
+    void exclusions.choose(name, false);
+    setNotice({ text: `${name} will be backed up again.` });
+  }
 
-  /** Stops backing up a game, and moves its backups to the Recycle Bin. */
-  const exclude = ({ name, backups }: Game) =>
-    perform("Excluding the game…", async () => {
-      await api.setExcluded(name, true);
-      let text = `${name} is excluded now.`;
-      if (backups.length > 0) {
-        try {
-          await api.removeBackups(name);
-        } catch (reason) {
-          throw `${text} But its backups couldn't be removed. ${reason}`;
-        }
-        text += " Its backups are in the Recycle Bin.";
+  /**
+   * Stops backing up a game. Shows at once, and is saved in the background, so the next game
+   * can be excluded right away. Its backups then go to the Recycle Bin, also in the background.
+   */
+  function exclude({ name, backups }: Game) {
+    const saved = exclusions.choose(name, true);
+    let text = `${name} is excluded now.`;
+    if (excluded === "hide") {
+      // The game is hidden now, so its window would show a game that isn't there.
+      setOpenGame((open) => (open === name ? null : open));
+      text += " To see the game again, turn on “Show Excluded Games”.";
+    }
+    if (backups.length === 0) {
+      setNotice({ text, action: { label: "Undo", run: () => include(name) } });
+      return;
+    }
+    // Undo can't bring the backups back, so it isn't offered here.
+    setNotice({ text });
+    void inBackground(`Moving the backups of ${name} to the Recycle Bin…`, async () => {
+      // Only once it is really excluded, and if it wasn't included again meanwhile.
+      if (!(await saved)) return null;
+      try {
+        await api.removeBackups(name);
+      } catch (reason) {
+        throw `${name} is excluded, but its backups couldn't be removed. ${reason}`;
+      } finally {
+        await refresh().catch(() => undefined);
       }
-      if (excluded === "hide") {
-        // Nothing behind the game's window can be used while it's open, so close it too.
-        setOpenGame(null);
-        text += " To see the game again, turn on “Show Excluded Games”.";
-      }
-      // Undo can't bring the backups back, so don't offer it then.
-      const undo = { label: "Undo", run: () => void include(name) };
-      return { text, action: backups.length > 0 ? undefined : undo };
+      return { text: `${name} is excluded. Its backups are in the Recycle Bin.` };
     });
+  }
 
   /** What the right-click menu and the text-only list can do with a game. */
   const actionsFor = (game: Game): GameActions => ({
     onBackUp: () => void backUp(game.name),
     onRestore: () => setAskingRestore({ game, backup: game.backups[0], canPick: true }),
     onToggleExcluded: () => {
-      if (game.excluded) void include(game.name);
+      if (game.excluded) include(game.name);
       else if (game.backups.length > 0) setAskingExclude(game);
-      else void exclude(game);
+      else exclude(game);
     },
     onRemove: game.addedByHand ? () => setAskingRemove(game) : undefined,
   });
@@ -420,6 +473,7 @@ export default function App() {
 
   const busyText =
     busy && typeof progress === "number" ? `${busy} ${toPercent(progress)}%` : busy;
+  const workingText = working.length > 0 ? working[working.length - 1] : null;
 
   /** Good news, shown in place of the number of games. Only problems get a box. */
   const message = !busyText && !selected && notice && !notice.error ? notice : null;
@@ -456,6 +510,7 @@ export default function App() {
           <span title={message?.text}>
             {busyText ??
               message?.text ??
+              workingText ??
               (scanning
                 ? "Scanning for saves…"
                 : library &&
@@ -616,6 +671,7 @@ export default function App() {
           poster={posters[selected.name]}
           showPoster={!listView}
           busy={busyText}
+          working={workingText}
           notice={noticeBox}
           onBackUp={() => void backUp(selected.name)}
           onRestore={(backup) => setAskingRestore({ game: selected, backup })}
@@ -676,7 +732,7 @@ export default function App() {
           onCancel={() => setAskingExclude(null)}
           onContinue={() => {
             setAskingExclude(null);
-            void exclude(askingExclude);
+            exclude(askingExclude);
           }}
         >
           <p>

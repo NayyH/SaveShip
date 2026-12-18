@@ -8,6 +8,7 @@
     "build": "tsc && vite build",
     "preview": "vite preview",
     "tauri": "tauri",
+    "test": "node --test --test-timeout=10000 tests/*.test.ts",
     "setup": "powershell -NoProfile -ExecutionPolicy Bypass -File scripts/get-ludusavi.ps1"
   },
   "dependencies": {

@@ -13,7 +13,10 @@ use std::sync::{Mutex, MutexGuard};
 use std::time::Instant;
 
 use serde::Deserialize;
+use serde_json::Value;
 
+use crate::custom_games::{ListedPaths, ListsKey};
+use crate::remembered::Remembered;
 use crate::unlisted_saves::OtherPlaces;
 
 // ---------- What we read from Ludusavi ----------
@@ -98,6 +101,11 @@ pub struct Ludusavi {
     pub places: OtherPlaces,
     busy: Mutex<()>,
     editing_settings: Mutex<()>,
+    editing_config: Mutex<()>,
+    /// What `config show` printed, kept while the config file stays the same.
+    pub config_cache: Remembered<Option<Vec<u8>>, Value>,
+    /// One game from Ludusavi's game lists, kept while the lists and the config stay the same.
+    pub listed_cache: Remembered<ListsKey, ListedPaths>,
     /// How many full scans have finished, so others can notice a new one.
     scans: AtomicU64,
     /// When SaveShip itself last wrote saves, in a restore.
@@ -112,6 +120,9 @@ impl Ludusavi {
             places: OtherPlaces::default(),
             busy: Mutex::new(()),
             editing_settings: Mutex::new(()),
+            editing_config: Mutex::new(()),
+            config_cache: Remembered::new(),
+            listed_cache: Remembered::new(),
             scans: AtomicU64::new(0),
             own_changes: Mutex::new(None),
         }
@@ -151,6 +162,15 @@ impl Ludusavi {
     /// Settings have their own lock, so changing one never has to wait for a scan.
     pub fn editing_settings(&self) -> MutexGuard<'_, ()> {
         self.editing_settings
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// Hold this while reading the config file, changing it and writing it back, so two
+    /// changes at once can't undo each other. Unlike `one_at_a_time`, it never has to wait
+    /// for a scan or a backup.
+    pub fn editing_config(&self) -> MutexGuard<'_, ()> {
+        self.editing_config
             .lock()
             .unwrap_or_else(|e| e.into_inner())
     }

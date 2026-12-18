@@ -93,7 +93,6 @@ export function GameRow(props: RowProps) {
           Restore
         </button>
         <button
-          disabled={busy}
           title={game.excluded ? "Include In Backups" : "Exclude From Backups"}
           onClick={actions.onToggleExcluded}
         >

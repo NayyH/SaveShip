@@ -162,12 +162,21 @@ impl Ludusavi {
     }
 
     /// Turns backing up a game off or on. See `remove_backups` for its existing backups.
+    /// The window uses `set_excluded_games`.
+    #[cfg(test)]
     pub fn set_excluded(&self, game: &str, excluded: bool) -> Result<(), String> {
+        self.set_excluded_games(&BTreeMap::from([(game.to_string(), excluded)]))
+    }
+
+    /// The same for several games, in one write. `true` means excluded.
+    pub fn set_excluded_games(&self, changes: &BTreeMap<String, bool>) -> Result<(), String> {
         self.edit_settings(|settings| {
-            if excluded {
-                settings.excluded_games.insert(game.to_string());
-            } else {
-                settings.excluded_games.remove(game);
+            for (game, &excluded) in changes {
+                if excluded {
+                    settings.excluded_games.insert(game.clone());
+                } else {
+                    settings.excluded_games.remove(game);
+                }
             }
         })
     }
@@ -183,5 +192,48 @@ impl Ludusavi {
         fs::create_dir_all(&self.data_dir).map_err(|e| e.to_string())?;
         let text = serde_json::to_string(data).map_err(|e| e.to_string())?;
         write_safely(&self.data_dir.join(file), &text)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn ludusavi(test: &str) -> Ludusavi {
+        let id = std::process::id();
+        let folder = std::env::temp_dir().join(format!("saveship-test-{id}-{test}"));
+        let _ = fs::remove_dir_all(&folder);
+        fs::create_dir_all(&folder).unwrap();
+        // These tests never start Ludusavi.
+        Ludusavi::new(PathBuf::from("no-ludusavi.exe"), folder)
+    }
+
+    #[test]
+    fn excludes_and_includes_several_games_in_one_write() {
+        let ludusavi = ludusavi("exclude-several");
+        ludusavi.set_excluded("Old", true).unwrap();
+        let changes = BTreeMap::from([
+            ("A".to_string(), true),
+            ("B".to_string(), true),
+            ("Old".to_string(), false),
+        ]);
+        ludusavi.set_excluded_games(&changes).unwrap();
+        let excluded = ludusavi.settings().unwrap().excluded_games;
+        assert_eq!(excluded, BTreeSet::from(["A".to_string(), "B".to_string()]));
+        // Nothing else changed, and no half-written file was left behind.
+        assert_eq!(ludusavi.settings().unwrap().keep_backups, 10);
+        assert!(!ludusavi.data_dir.join("settings.part").exists());
+        fs::remove_dir_all(&ludusavi.data_dir).unwrap();
+    }
+
+    #[test]
+    fn never_writes_over_settings_it_cant_read() {
+        let ludusavi = ludusavi("exclude-damaged");
+        let file = ludusavi.data_dir.join(FILE);
+        fs::write(&file, "{ not json").unwrap();
+        let changes = BTreeMap::from([("A".to_string(), true)]);
+        assert!(ludusavi.set_excluded_games(&changes).is_err());
+        assert_eq!(fs::read_to_string(&file).unwrap(), "{ not json");
+        fs::remove_dir_all(&ludusavi.data_dir).unwrap();
     }
 }

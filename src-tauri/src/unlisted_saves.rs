@@ -157,6 +157,7 @@ impl Ludusavi {
         }
         self.save_data(FOUND, &found)?;
 
+        let _config = self.editing_config();
         let before = self.read_config()?;
         let mut config = before.clone();
         self.use_list(&mut config["manifest"]["secondary"]);

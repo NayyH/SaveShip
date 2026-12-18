@@ -58,10 +58,11 @@ export function GameMenu({ game, x, y, busy, onClose, ...actions }: Props) {
     items[(next + items.length) % items.length].focus();
   }
 
-  const item = (label: string, run: () => void) => (
+  /** `always` items can be used while a backup or a restore runs. */
+  const item = (label: string, run: () => void, always = false) => (
     <button
       role="menuitem"
-      disabled={busy}
+      disabled={busy && !always}
       onClick={() => {
         menu.current?.hidePopover();
         run();
@@ -90,6 +91,7 @@ export function GameMenu({ game, x, y, busy, onClose, ...actions }: Props) {
       {item(
         game.excluded ? "Include In Backups" : "Exclude From Backups",
         actions.onToggleExcluded,
+        true,
       )}
       {actions.onRemove && item("Remove Game", actions.onRemove)}
     </div>

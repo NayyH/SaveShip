@@ -180,13 +180,16 @@ export const setSaveLocations = (name: string, locations: string[]) =>
 export const resetSaveLocations = (name: string) =>
   invoke<void>("reset_save_locations", { name });
 
+/** Looks at one game's saves again. Waits for a scan or a backup that is running. */
+export const rescanGame = (name: string) => invoke<void>("rescan_game", { name });
+
 /** Sets the program that belongs to a game, or forgets it when given null. */
 export const setProgram = (name: string, program: string | null) =>
   invoke<void>("set_program", { name, program });
 
-/** Turns backing up a game off or on. */
-export const setExcluded = (name: string, excluded: boolean) =>
-  invoke<void>("set_excluded", { name, excluded });
+/** Turns backing up games off (true) or on (false), several at once. */
+export const setExcluded = (changes: Record<string, boolean>) =>
+  invoke<void>("set_excluded", { changes });
 
 /** Moves every backup of a game to the Recycle Bin. */
 export const removeBackups = (name: string) => invoke<void>("remove_backups", { name });
