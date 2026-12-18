@@ -15,10 +15,16 @@ try {
         $url = "https://github.com/mtkennerly/ludusavi/releases/download/$version/ludusavi-$version-win64.zip"
         Invoke-WebRequest -UseBasicParsing $url -OutFile $ZipPath
     }
-    if ((Get-FileHash $ZipPath -Algorithm SHA256).Hash -ne $sha256) {
+    # .NET instead of Get-FileHash and Expand-Archive: on GitHub's runners those
+    # cmdlets can be missing when Windows PowerShell is started from PowerShell 7.
+    $stream = [IO.File]::OpenRead((Resolve-Path $ZipPath))
+    try { $hash = [BitConverter]::ToString([Security.Cryptography.SHA256]::Create().ComputeHash($stream)) -replace '-' }
+    finally { $stream.Dispose() }
+    if ($hash -ne $sha256) {
         throw "Checksum mismatch for $ZipPath. Not using this file."
     }
-    Expand-Archive $ZipPath (Join-Path $work 'out')
+    Add-Type -AssemblyName System.IO.Compression.FileSystem
+    [IO.Compression.ZipFile]::ExtractToDirectory((Resolve-Path $ZipPath), (Join-Path $work 'out'))
     Copy-Item (Join-Path $work 'out\ludusavi.exe') $target -Force
     Write-Output "Ludusavi $version is ready."
 }
